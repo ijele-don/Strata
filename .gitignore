@@ -1,0 +1,30 @@
+# Rust / Soroban
+target/
+Cargo.lock
+*.wasm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Node / SvelteKit
+node_modules/
+.svelte-kit/
+build/
+.env
+.env.local
+
+# Secrets
+*.secret
+deployer_keypair.json
+.env.contracts
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/settings.json
