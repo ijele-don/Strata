@@ -1,0 +1,20 @@
+[package]
+name = "collateral-policy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+composition-registry = { path = "../composition-registry" }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+composition-registry = { path = "../composition-registry", features = ["testutils"] }
+attestor-directory = { path = "../attestor-directory", features = ["testutils"] }
+
+[features]
+testutils = ["soroban-sdk/testutils"]
