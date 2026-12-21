@@ -69,9 +69,13 @@ def bps_map_to_on_chain(bps_map: dict[str, int]) -> list[tuple[int, int]]:
 
 def validate_bps_map(bps_map: dict[str, int]) -> None:
     """Raise ValueError if the bps map is invalid."""
+    if not bps_map:
+        raise ValueError("BPS map must not be empty")
+    for code, bps in bps_map.items():
+        if code not in CANONICAL_CATEGORIES:
+            raise ValueError(f"Unknown category code: {code!r}")
+        if bps < 0 or bps > 10_000:
+            raise ValueError(f"BPS for {code!r} out of range [0, 10000]: {bps}")
     total = sum(bps_map.values())
     if total != 10_000:
         raise ValueError(f"BPS must sum to 10000, got {total}")
-    for code in bps_map:
-        if code not in CANONICAL_CATEGORIES:
-            raise ValueError(f"Unknown category code: {code!r}")

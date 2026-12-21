@@ -88,3 +88,21 @@ def test_composition_entries_are_sorted_by_ordinal() -> None:
     )
     ordinals = [e["ordinal"] for e in s.composition]
     assert ordinals == sorted(ordinals), "composition entries must be sorted by ordinal"
+
+
+def test_validate_bps_map_rejects_empty_and_negative() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        validate_bps_map({})
+    with pytest.raises(ValueError, match="out of range"):
+        validate_bps_map({"InsuredBankCash": 15_000, "TBillShort": -5_000})
+
+
+def test_canonicalise_rejects_non_positive_reserve() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        canonicalise(
+            asset_sac="GA_X", issuer_id="i",
+            as_of=date(2026, 1, 1),
+            bps_map={"InsuredBankCash": 10_000},
+            total_reserve_usd_cents=0,
+            report_cid="cid", attestor_id="", issuer_sig_hex="",
+        )

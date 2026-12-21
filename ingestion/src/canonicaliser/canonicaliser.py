@@ -32,6 +32,8 @@ from typing import Any
 from pydantic import BaseModel
 
 from .taxonomy import (
+    CANONICAL_CATEGORIES,
+    ORDINAL_TO_CODE,
     TAXONOMY_VERSION,
     bps_map_to_on_chain,
     validate_bps_map,
@@ -69,17 +71,18 @@ def canonicalise(
     The sha256_hex is the report_hash committed on-chain alongside the CID.
     """
     validate_bps_map(bps_map)
+    if total_reserve_usd_cents <= 0:
+        raise ValueError(
+            f"total_reserve_usd_cents must be positive, got {total_reserve_usd_cents}"
+        )
 
-    from .taxonomy import CANONICAL_CATEGORIES
     pairs = bps_map_to_on_chain(bps_map)
     composition = [
         {
             "ordinal": ordinal,
-            "code": next(c for c, (_, o, _) in CANONICAL_CATEGORIES.items() if o == ordinal),
+            "code": (code := ORDINAL_TO_CODE[ordinal]),
             "bps": bps,
-            "tier": CANONICAL_CATEGORIES[
-                next(c for c, (_, o, _) in CANONICAL_CATEGORIES.items() if o == ordinal)
-            ][0].value,
+            "tier": CANONICAL_CATEGORIES[code][0].value,
         }
         for ordinal, bps in pairs
     ]

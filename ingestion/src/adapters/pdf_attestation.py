@@ -23,8 +23,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
-import pdfplumber
-
 CONFIDENCE_THRESHOLD = 0.75
 
 
@@ -54,6 +52,13 @@ class PDFAttestationAdapter:
         )
         sha = hashlib.sha256(raw_bytes).hexdigest()
         result = PDFExtractionResult(source_hash=sha)
+
+        try:
+            import pdfplumber
+        except ImportError as exc:
+            raise RuntimeError(
+                "pdfplumber is required for PDF extraction; install ingestion/requirements.txt"
+            ) from exc
 
         with pdfplumber.open(pdf_source if isinstance(pdf_source, Path)
                              else __import__("io").BytesIO(raw_bytes)) as pdf:

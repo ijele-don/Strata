@@ -50,7 +50,7 @@ class CategoryItem(BaseModel):
 class GeniusDisclosureDocument(BaseModel):
     issuer_id: str
     as_of: date
-    total_reserve_usd: float
+    total_reserve_usd: float = Field(gt=0)
     categories: list[CategoryItem]
     issuer_sig_hex: str = ""
 
@@ -64,10 +64,14 @@ class GeniusDisclosureDocument(BaseModel):
 
     @field_validator("categories")
     @classmethod
-    def all_codes_canonical(cls, v: list[CategoryItem]) -> list[CategoryItem]:
+    def all_codes_canonical_and_unique(cls, v: list[CategoryItem]) -> list[CategoryItem]:
+        seen: set[str] = set()
         for item in v:
             if item.code not in CANONICAL_CATEGORIES:
                 raise ValueError(f"unknown category code: {item.code!r}")
+            if item.code in seen:
+                raise ValueError(f"duplicate category code: {item.code!r}")
+            seen.add(item.code)
         return v
 
 

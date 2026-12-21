@@ -35,3 +35,19 @@ def test_batch_classify_returns_same_length(clf: ReserveLineClassifier) -> None:
     ]
     results = clf.classify_batch(lines)
     assert len(results) == len(lines)
+
+
+def test_fit_rejects_unknown_label() -> None:
+    inst = ReserveLineClassifier()
+    with pytest.raises(ValueError, match="Unknown category labels"):
+        inst.fit(["Some bank cash"], ["NotACategory"])
+
+
+def test_retrain_with_feedback_incorporates_new_examples() -> None:
+    inst = ReserveLineClassifier.load()
+    inst.retrain_with_feedback([
+        ("Tokenised treasury liquidity vault share", "TokenizedFundShare"),
+        ("Tokenised treasury liquidity vault share", "TokenizedFundShare"),
+    ])
+    res = inst.classify("Tokenised treasury liquidity vault share")
+    assert res.predicted_code == "TokenizedFundShare"

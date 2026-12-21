@@ -62,6 +62,12 @@ class ReserveLineClassifier:
 
     def fit(self, texts: list[str], labels: list[str]) -> None:
         """Train on labelled line items."""
+        if not texts or len(texts) != len(labels):
+            raise ValueError("texts and labels must be non-empty and of equal length")
+        unknown = [label for label in labels if label not in CANONICAL_CATEGORIES]
+        if unknown:
+            raise ValueError(f"Unknown category labels: {sorted(set(unknown))}")
+
         self._pipeline = Pipeline([
             ("tfidf", TfidfVectorizer(
                 analyzer="word",
@@ -72,12 +78,16 @@ class ReserveLineClassifier:
             ("clf", LogisticRegression(
                 max_iter=1000,
                 class_weight="balanced",
-                C=1.0,
+                C=20.0,
                 solver="lbfgs",
-                multi_class="multinomial",
             )),
         ])
         self._pipeline.fit(texts, labels)
+
+    def retrain_with_feedback(self, feedback: list[tuple[str, str]]) -> None:
+        """Retrain on synthetic bootstrap examples combined with operator-reviewed labels."""
+        combined = list(SYNTHETIC_TRAINING_EXAMPLES) + list(feedback)
+        self.fit([t for t, _ in combined], [l for _, l in combined])
 
     def save(self, path: Path = MODEL_PATH) -> None:
         joblib.dump(self._pipeline, path)
@@ -103,7 +113,7 @@ class ReserveLineClassifier:
         proba = self._pipeline.predict_proba([line_text])[0]
         idx = int(np.argmax(proba))
         confidence = float(proba[idx])
-        code = self._pipeline.classes_[idx]
+        code = str(self._pipeline.classes_[idx])
 
         return ClassificationResult(
             line_text=line_text,
