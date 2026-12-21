@@ -4,13 +4,14 @@
  */
 
 import {
-  Keypair,
+  Address,
   BASE_FEE,
+  Contract,
+  Keypair,
   TransactionBuilder,
-  Operation,
+  rpc,
   xdr,
 } from '@stellar/stellar-sdk';
-import { Aurora } from '@stellar/stellar-sdk';
 
 export interface PublishParams {
   assetAddress: string;
@@ -24,19 +25,31 @@ export interface PublishParams {
   contractId: string;
 }
 
+export function splitU128(value: string): { hi: bigint; lo: bigint } {
+  const n = BigInt(value);
+  if (n < 0n) {
+    throw new RangeError(`u128 value must be non-negative, got ${value}`);
+  }
+  const hi = n >> 64n;
+  const lo = n & 0xFFFFFFFFFFFFFFFFn;
+  return { hi, lo };
+}
+
 export class SorobanRelayClient {
-  private readonly server: Aurora.Server;
+  private readonly server: rpc.Server;
   private readonly keypair: Keypair;
   private readonly networkPassphrase: string;
 
-  constructor(horizonUrl: string, networkPassphrase: string, adminSecret: string) {
-    this.server = new Aurora.Server(horizonUrl, { allowHttp: false });
+  constructor(rpcUrl: string, networkPassphrase: string, adminSecret: string) {
+    this.server = new rpc.Server(rpcUrl, {
+      allowHttp: rpcUrl.startsWith('http://'),
+    });
     this.keypair = Keypair.fromSecret(adminSecret);
     this.networkPassphrase = networkPassphrase;
   }
 
   async publishSnapshot(params: PublishParams): Promise<string> {
-    const account = await this.server.loadAccount(this.keypair.publicKey());
+    const account = await this.server.getAccount(this.keypair.publicKey());
 
     // Build the composition map as ScMap: [{key: ScU32, val: ScU32}]
     const mapEntries = params.composition.map(([ordinal, bps]) => {
@@ -46,24 +59,26 @@ export class SorobanRelayClient {
     });
     const compositionMap = xdr.ScVal.scvMap(mapEntries);
 
-    const assetAddr = this.addressVal(params.assetAddress);
+    const assetAddr = Address.fromString(params.assetAddress).toScVal();
     const asOfVal = xdr.ScVal.scvU64(xdr.Uint64.fromString(params.asOfUnix.toString()));
     const totalVal = this.u128Val(params.totalReserveUsdCents);
     const cidVal = xdr.ScVal.scvString(params.reportCid);
     const hashVal = xdr.ScVal.scvBytes(Buffer.from(params.reportHashHex, 'hex'));
     const attestorVal = xdr.ScVal.scvString(params.attestorId);
-    const issuersigVal = xdr.ScVal.scvBytes(Buffer.from(params.issuerSigHashHex, 'hex'));
+    const issuerSigVal = xdr.ScVal.scvBytes(Buffer.from(params.issuerSigHashHex, 'hex'));
 
-    const op = Operation.invokeHostFunction({
-      func: xdr.HostFunction.hostFnInvokeContract(
-        new xdr.InvokeContractArgs({
-          contractAddress: this.contractAddr(params.contractId),
-          functionName: 'publish_snapshot',
-          args: [assetAddr, asOfVal, compositionMap, totalVal, cidVal, hashVal, attestorVal, issuersigVal],
-        }),
-      ),
-      auth: [],
-    });
+    const contract = new Contract(params.contractId);
+    const op = contract.call(
+      'publish_snapshot',
+      assetAddr,
+      asOfVal,
+      compositionMap,
+      totalVal,
+      cidVal,
+      hashVal,
+      attestorVal,
+      issuerSigVal,
+    );
 
     const tx = new TransactionBuilder(account, {
       fee: BASE_FEE,
@@ -73,45 +88,20 @@ export class SorobanRelayClient {
       .setTimeout(60)
       .build();
 
-    tx.sign(this.keypair);
-    const resp = await this.server.sendTransaction(tx);
+    const prepared = await this.server.prepareTransaction(tx);
+    prepared.sign(this.keypair);
+    const resp = await this.server.sendTransaction(prepared);
     if (resp.status === 'ERROR') {
-      throw new Error(`Transaction failed: ${JSON.stringify(resp.errorResultXdr)}`);
+      throw new Error(`Transaction failed: ${JSON.stringify(resp.errorResult?.toXDR('base64'))}`);
     }
     return resp.hash;
   }
 
-  private contractAddr(id: string): xdr.ScAddress {
-    const kp = Keypair.fromPublicKey(id);
-    const raw = kp.rawPublicKey();
-    const h = new xdr.Hash();
-    Buffer.from(h).set(raw.subarray(0, 32));
-    return new xdr.ScAddress({
-      type: xdr.ScAddressType.scAddressTypeContract(),
-      contractId: h,
-    });
-  }
-
-  private addressVal(addr: string): xdr.ScVal {
-    const kp = Keypair.fromPublicKey(addr);
-    const raw = kp.rawPublicKey();
-    const aid = new xdr.AccountId();
-    aid.setAddress(addr);
-    return xdr.ScVal.scvAddress(
-      new xdr.ScAddress({
-        type: xdr.ScAddressType.scAddressTypeAccount(),
-        accountId: aid,
-      }),
-    );
-  }
-
   private u128Val(value: string): xdr.ScVal {
-    const n = BigInt(value);
-    const hi = n >> 64n;
-    const lo = n & 0xFFFFFFFFFFFFFFFFn;
-    return xdr.ScVal.scvI128(
-      new xdr.Int128Parts({
-        hi: xdr.Int64.fromString(hi.toString()),
+    const { hi, lo } = splitU128(value);
+    return xdr.ScVal.scvU128(
+      new xdr.UInt128Parts({
+        hi: xdr.Uint64.fromString(hi.toString()),
         lo: xdr.Uint64.fromString(lo.toString()),
       }),
     );

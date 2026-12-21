@@ -14,7 +14,11 @@
  */
 
 import { IPFSPinner, sha256hex } from '../ipfs/pinner.js';
-import { SorobanRelayClient } from '../stellar/client.js';
+import type { PublishParams, SorobanRelayClient } from '../stellar/client.js';
+
+export interface StellarSubmitter {
+  publishSnapshot(params: PublishParams): Promise<string>;
+}
 
 export interface PendingSnapshot {
   snapshotId: number;
@@ -37,12 +41,22 @@ export interface PublishResult {
 export class PublicationPipeline {
   constructor(
     private readonly pinner: IPFSPinner,
-    private readonly stellar: SorobanRelayClient,
+    private readonly stellar: SorobanRelayClient | StellarSubmitter,
     private readonly contractId: string,
     private readonly ingestionBaseUrl: string,
   ) {}
 
   async publishOne(snapshot: PendingSnapshot): Promise<PublishResult> {
+    if (snapshot.composition.length === 0) {
+      throw new Error(`Snapshot ${snapshot.snapshotId} has empty composition`);
+    }
+    const totalBps = snapshot.composition.reduce((acc, [, bps]) => acc + bps, 0);
+    if (totalBps !== 10_000) {
+      throw new Error(
+        `Snapshot ${snapshot.snapshotId} bps sum to ${totalBps}, expected 10000`,
+      );
+    }
+
     // 1. Pin to IPFS
     const cid = await this.pinner.pinJSON(
       snapshot.canonicalJson,
@@ -84,11 +98,17 @@ export class PublicationPipeline {
         const r = await this.publishOne(snap);
         results.push(r);
         // Mark published in the ingestion DB
-        await fetch(`${this.ingestionBaseUrl}/snapshots/${snap.snapshotId}/published`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cid: r.cid, reportHash: r.reportHash, txHash: r.txHash }),
-        });
+        const patchResp = await fetch(
+          `${this.ingestionBaseUrl}/snapshots/${snap.snapshotId}/published`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cid: r.cid, reportHash: r.reportHash, txHash: r.txHash }),
+          },
+        );
+        if (!patchResp.ok) {
+          throw new Error(`Ingestion callback failed: HTTP ${patchResp.status}`);
+        }
       } catch (err) {
         console.error(`[strata-relay] failed to publish snapshot ${snap.snapshotId}: ${err}`);
       }

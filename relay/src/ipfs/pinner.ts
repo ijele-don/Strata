@@ -42,7 +42,29 @@ export class IPFSPinner {
   }
 }
 
+/**
+ * Deterministically serialise a JSON value with lexicographically sorted object
+ * keys at every depth and compact separators, matching Python's
+ * `json.dumps(obj, sort_keys=True, separators=(",", ":"))`.
+ */
+export function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonStringify(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort();
+  const entries = keys.map(
+    (k) => `${JSON.stringify(k)}:${canonicalJsonStringify(obj[k])}`,
+  );
+  return `{${entries.join(',')}}`;
+}
+
 export function sha256hex(json: unknown): string {
-  const str = JSON.stringify(json, Object.keys(json as object).sort());
+  const str = canonicalJsonStringify(json);
   return createHash('sha256').update(str).digest('hex');
 }

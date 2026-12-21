@@ -13,7 +13,7 @@ import { PublicationPipeline } from './pipeline/publish.js';
 const env = {
   PINATA_API_KEY:          process.env.STRATA_PINATA_API_KEY ?? '',
   PINATA_SECRET:           process.env.STRATA_PINATA_SECRET ?? '',
-  STELLAR_HORIZON_URL:     process.env.STRATA_HORIZON_URL ?? 'https://horizon-testnet.stellar.org',
+  STELLAR_RPC_URL:         process.env.STRATA_SOROBAN_RPC_URL ?? process.env.STRATA_HORIZON_URL ?? 'https://soroban-testnet.stellar.org',
   STELLAR_PASSPHRASE:      process.env.STRATA_NETWORK_PASSPHRASE ?? 'Test SDF Network ; September 2015',
   ADMIN_SECRET:            process.env.STRATA_ADMIN_SECRET ?? '',
   CONTRACT_ID:             process.env.STRATA_REGISTRY_CONTRACT_ID ?? '',
@@ -24,7 +24,7 @@ const env = {
 
 const pinner = new IPFSPinner(env.PINATA_API_KEY, env.PINATA_SECRET);
 const stellar = new SorobanRelayClient(
-  env.STELLAR_HORIZON_URL,
+  env.STELLAR_RPC_URL,
   env.STELLAR_PASSPHRASE,
   env.ADMIN_SECRET,
 );
