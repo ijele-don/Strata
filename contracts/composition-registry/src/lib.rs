@@ -43,13 +43,14 @@
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
+    Address, BytesN, Env, Map, String, Symbol, Vec,
 };
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const TOTAL_BPS: u32 = 10_000;
 const MAX_CATEGORIES: u32 = 16;
+const MAX_CATEGORY_ORDINAL: u32 = 10;
 const DAILY_FRESHNESS_SECS: u64 = 26 * 3600;        // 26h grace
 const MONTHLY_FRESHNESS_SECS: u64 = 32 * 24 * 3600; // 32-day grace
 const MAX_HISTORY: u32 = 24;                          // snapshots retained per asset
@@ -181,6 +182,14 @@ impl CompositionRegistry {
     ) -> AssetConfig {
         Self::require_admin(&env);
 
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::AssetConfig(asset.clone()))
+        {
+            panic!("asset already registered");
+        }
+
         let config = AssetConfig {
             asset: asset.clone(),
             issuer_id,
@@ -202,6 +211,28 @@ impl CompositionRegistry {
 
         env.events().publish((EVT_ASSET, asset), ());
         config
+    }
+
+    /// Activate or deactivate a registered asset. Admin only.
+    pub fn set_asset_active(env: Env, asset: Address, active: bool) {
+        Self::require_admin(&env);
+        let mut config: AssetConfig = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AssetConfig(asset.clone()))
+            .expect("asset not registered");
+        config.active = active;
+        env.storage()
+            .persistent()
+            .set(&DataKey::AssetConfig(asset), &config);
+    }
+
+    /// Return the configuration for a registered asset.
+    pub fn get_asset_config(env: Env, asset: Address) -> AssetConfig {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AssetConfig(asset))
+            .expect("asset not registered")
     }
 
     // ── Snapshot publication ──────────────────────────────────────────────────
@@ -247,12 +278,15 @@ impl CompositionRegistry {
             panic!("as_of is too far in the past");
         }
 
-        // 3 — composition bps invariant
+        // 3 — composition bps invariant & canonical keys
         if composition.len() == 0 || composition.len() > MAX_CATEGORIES {
             panic!("composition must have 1–16 category entries");
         }
         let mut total_bps: u32 = 0;
-        for (_, bps) in composition.iter() {
+        for (key, bps) in composition.iter() {
+            if key > MAX_CATEGORY_ORDINAL {
+                panic!("unknown category ordinal");
+            }
             total_bps = total_bps
                 .checked_add(bps)
                 .expect("bps overflow");
@@ -261,9 +295,15 @@ impl CompositionRegistry {
             panic!("composition shares must sum to exactly 10000 bps");
         }
 
-        // 4 — total reserve
+        // 4 — total reserve & dual-anchor integrity
         if total_reserve_usd_cents == 0 {
             panic!("total_reserve_usd_cents must be positive");
+        }
+        if report_cid.len() == 0 {
+            panic!("report_cid must not be empty");
+        }
+        if report_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            panic!("report_hash must be non-zero");
         }
 
         // 5 — attestor
@@ -272,14 +312,17 @@ impl CompositionRegistry {
             .persistent()
             .get(&DataKey::DirectoryAddress)
             .expect("not initialised");
-        let empty_id: String = "".into();
-        let is_attested = attestor_id != empty_id;
-        if is_attested {
+        let empty_id: String = String::from_str(&env, "");
+        let is_attested = if attestor_id != empty_id {
             let dir = attestor_directory::AttestorDirectoryClient::new(&env, &dir_addr);
-            if !dir.is_active(&attestor_id) {
+            let record = dir.get_attestor(&attestor_id);
+            if !record.active {
                 panic!("attestor_id is not an active registered attestor");
             }
-        }
+            record.license_class != attestor_directory::LicenseClass::Issuer
+        } else {
+            false
+        };
 
         let snapshot = CompositionSnapshot {
             as_of,
@@ -442,31 +485,35 @@ impl CompositionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Address, Bytes, BytesN, Env, Map, String};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger},
+        Address, Bytes, BytesN, Env, Map,
+    };
 
     fn hash(env: &Env, s: u8) -> BytesN<32> { BytesN::from_array(env, &[s; 32]) }
 
-    fn setup_registry(env: &Env) -> (CompositionRegistryClient, Address, Address) {
+    fn setup_registry(env: &Env) -> (CompositionRegistryClient<'_>, Address, Address) {
         env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
         let admin = Address::generate(env);
 
         // Wire a stub AttestorDirectory
-        let dir_id = env.register_contract(None, attestor_directory::AttestorDirectory);
+        let dir_id = env.register(attestor_directory::AttestorDirectory, ());
         let dir = attestor_directory::AttestorDirectoryClient::new(env, &dir_id);
         dir.init(&admin);
         dir.register_attestor(
-            &"deloitte".into(),
-            &"Deloitte".into(),
+            &String::from_str(&env, "deloitte"),
+            &String::from_str(&env, "Deloitte"),
             &Bytes::from_slice(env, &[7u8; 32]),
             &attestor_directory::LicenseClass::BigFour,
         );
 
-        let reg_id = env.register_contract(None, CompositionRegistry);
+        let reg_id = env.register(CompositionRegistry, ());
         let reg = CompositionRegistryClient::new(env, &reg_id);
         reg.init(&admin, &dir_id);
 
         let asset = Address::generate(env);
-        reg.register_asset(&asset, &"circle".into(), &FreshnessClass::AttestedMonthly);
+        reg.register_asset(&asset, &String::from_str(&env, "circle"), &FreshnessClass::AttestedMonthly);
 
         (reg, admin, asset)
     }
@@ -495,9 +542,9 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &composition_mixed(&env),
             &1_000_000_000_00u128, // $1B
-            &"bafybeicid123".into(),
+            &String::from_str(&env, "bafybeicid123"),
             &hash(&env, 1),
-            &"deloitte".into(),
+            &String::from_str(&env, "deloitte"),
             &hash(&env, 2),
         );
 
@@ -521,9 +568,9 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &500_000_000_00u128,
-            &"bafybeicid999".into(),
+            &String::from_str(&env, "bafybeicid999"),
             &hash(&env, 3),
-            &"".into(), // issuer-only
+            &String::from_str(&env, ""), // issuer-only
             &hash(&env, 4),
         );
         assert!(!snap.is_attested);
@@ -542,40 +589,41 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &bad,
             &100_000_000u128,
-            &"bafycid".into(),
+            &String::from_str(&env, "bafycid"),
             &hash(&env, 5),
-            &"".into(),
+            &String::from_str(&env, ""),
             &hash(&env, 6),
         );
     }
 
     #[test]
-    #[should_panic(expected = "inactive registered attestor")]
+    #[should_panic(expected = "not an active registered attestor")]
     fn test_revoked_attestor_rejected() {
         let env = Env::default();
         env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
         let admin = Address::generate(&env);
 
-        let dir_id = env.register_contract(None, attestor_directory::AttestorDirectory);
+        let dir_id = env.register(attestor_directory::AttestorDirectory, ());
         let dir = attestor_directory::AttestorDirectoryClient::new(&env, &dir_id);
         dir.init(&admin);
         dir.register_attestor(
-            &"firm-x".into(), &"X".into(),
+            &String::from_str(&env, "firm-x"), &String::from_str(&env, "X"),
             &Bytes::from_slice(&env, &[9u8; 32]),
             &attestor_directory::LicenseClass::CPA,
         );
-        dir.revoke_attestor(&"firm-x".into());
+        dir.revoke_attestor(&String::from_str(&env, "firm-x"));
 
-        let reg_id = env.register_contract(None, CompositionRegistry);
+        let reg_id = env.register(CompositionRegistry, ());
         let reg = CompositionRegistryClient::new(&env, &reg_id);
         reg.init(&admin, &dir_id);
         let asset = Address::generate(&env);
-        reg.register_asset(&asset, &"issuer".into(), &FreshnessClass::AttestedMonthly);
+        reg.register_asset(&asset, &String::from_str(&env, "issuer"), &FreshnessClass::AttestedMonthly);
 
         reg.publish_snapshot(
             &asset, &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env), &100_000_000u128,
-            &"cid".into(), &hash(&env, 7), &"firm-x".into(), &hash(&env, 8),
+            &String::from_str(&env, "cid"), &hash(&env, 7), &String::from_str(&env, "firm-x"), &hash(&env, 8),
         );
     }
 
@@ -590,13 +638,159 @@ mod tests {
                 &(env.ledger().timestamp() - 100 - i as u64),
                 &composition_all_cash(&env),
                 &100_000_000u128,
-                &"cid".into(),
-                &hash(&env, (i % 255) as u8),
-                &"".into(),
+                &String::from_str(&env, "cid"),
+                &hash(&env, ((i % 254) + 1) as u8),
+                &String::from_str(&env, ""),
                 &hash(&env, 1),
             );
         }
         let history = reg.snapshot_history(&asset);
         assert!(history.len() <= MAX_HISTORY);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown category ordinal")]
+    fn test_unknown_category_ordinal_rejected() {
+        let env = Env::default();
+        let (reg, _, asset) = setup_registry(&env);
+
+        let mut bad = Map::new(&env);
+        bad.set(99u32, 10_000u32);
+        reg.publish_snapshot(
+            &asset,
+            &(env.ledger().timestamp() - 100),
+            &bad,
+            &100_000_000u128,
+            &String::from_str(&env, "bafycid"),
+            &hash(&env, 1),
+            &String::from_str(&env, ""),
+            &hash(&env, 2),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "report_hash must be non-zero")]
+    fn test_zero_report_hash_rejected() {
+        let env = Env::default();
+        let (reg, _, asset) = setup_registry(&env);
+
+        reg.publish_snapshot(
+            &asset,
+            &(env.ledger().timestamp() - 100),
+            &composition_all_cash(&env),
+            &100_000_000u128,
+            &String::from_str(&env, "bafycid"),
+            &hash(&env, 0),
+            &String::from_str(&env, ""),
+            &hash(&env, 2),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "report_cid must not be empty")]
+    fn test_empty_report_cid_rejected() {
+        let env = Env::default();
+        let (reg, _, asset) = setup_registry(&env);
+
+        reg.publish_snapshot(
+            &asset,
+            &(env.ledger().timestamp() - 100),
+            &composition_all_cash(&env),
+            &100_000_000u128,
+            &String::from_str(&env, ""),
+            &hash(&env, 1),
+            &String::from_str(&env, ""),
+            &hash(&env, 2),
+        );
+    }
+
+    #[test]
+    fn test_issuer_class_attestor_sets_is_attested_false() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
+        let admin = Address::generate(&env);
+
+        let dir_id = env.register(attestor_directory::AttestorDirectory, ());
+        let dir = attestor_directory::AttestorDirectoryClient::new(&env, &dir_id);
+        dir.init(&admin);
+        dir.register_attestor(
+            &String::from_str(&env, "circle-self"),
+            &String::from_str(&env, "Circle Self"),
+            &Bytes::from_slice(&env, &[3u8; 32]),
+            &attestor_directory::LicenseClass::Issuer,
+        );
+
+        let reg_id = env.register(CompositionRegistry, ());
+        let reg = CompositionRegistryClient::new(&env, &reg_id);
+        reg.init(&admin, &dir_id);
+        let asset = Address::generate(&env);
+        reg.register_asset(&asset, &String::from_str(&env, "circle"), &FreshnessClass::AttestedMonthly);
+
+        let snap = reg.publish_snapshot(
+            &asset,
+            &(env.ledger().timestamp() - 60),
+            &composition_all_cash(&env),
+            &100_000_000u128,
+            &String::from_str(&env, "bafycid"),
+            &hash(&env, 1),
+            &String::from_str(&env, "circle-self"),
+            &hash(&env, 2),
+        );
+        assert!(!snap.is_attested);
+    }
+
+    #[test]
+    #[should_panic(expected = "asset already registered")]
+    fn test_duplicate_asset_registration_rejected() {
+        let env = Env::default();
+        let (reg, _, asset) = setup_registry(&env);
+        reg.register_asset(&asset, &String::from_str(&env, "circle"), &FreshnessClass::Daily);
+    }
+
+    #[test]
+    #[should_panic(expected = "asset is not active")]
+    fn test_deactivated_asset_rejects_publish() {
+        let env = Env::default();
+        let (reg, _, asset) = setup_registry(&env);
+        reg.set_asset_active(&asset, &false);
+        assert!(!reg.get_asset_config(&asset).active);
+
+        reg.publish_snapshot(
+            &asset,
+            &(env.ledger().timestamp() - 60),
+            &composition_all_cash(&env),
+            &100_000_000u128,
+            &String::from_str(&env, "bafycid"),
+            &hash(&env, 1),
+            &String::from_str(&env, ""),
+            &hash(&env, 2),
+        );
+    }
+
+    #[test]
+    fn test_daily_freshness_window_and_category_share() {
+        let env = Env::default();
+        let (reg, _, _) = setup_registry(&env);
+        let daily_asset = Address::generate(&env);
+        reg.register_asset(&daily_asset, &String::from_str(&env, "paxos"), &FreshnessClass::Daily);
+        assert_eq!(reg.freshness_class(&daily_asset), FreshnessClass::None);
+
+        reg.publish_snapshot(
+            &daily_asset,
+            &(env.ledger().timestamp() - 60),
+            &composition_mixed(&env),
+            &100_000_000u128,
+            &String::from_str(&env, "bafycid"),
+            &hash(&env, 1),
+            &String::from_str(&env, "deloitte"),
+            &hash(&env, 2),
+        );
+        assert_eq!(reg.freshness_class(&daily_asset), FreshnessClass::Daily);
+        assert_eq!(reg.category_share_bps(&daily_asset, &2), 5_000);
+        assert_eq!(reg.category_share_bps(&daily_asset, &9), 0);
+
+        env.ledger().with_mut(|l| l.timestamp += 27 * 3600);
+        assert_eq!(reg.freshness_class(&daily_asset), FreshnessClass::Lapsed);
     }
 }

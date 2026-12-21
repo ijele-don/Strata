@@ -16,7 +16,7 @@
 //! This contract makes the collateral factor a **deterministic function**
 //! of committed, dated composition state:
 //!
-//! ```
+//! ```text
 //! factor_bps = Σ (tier_weight_bps[t] * tier_share_bps[t]) / 10000
 //! ```
 //!
@@ -44,7 +44,7 @@
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    Address, Env, Map, String, Symbol,
+    Address, Env, Map, Symbol,
 };
 
 use composition_registry::{
@@ -115,6 +115,18 @@ impl CollateralPolicy {
     /// Set per-asset collateral policy. Admin only.
     pub fn set_asset_policy(env: Env, asset: Address, policy: AssetPolicy) {
         Self::require_admin(&env);
+        if policy.min_tier0_bps > 10_000
+            || policy.min_tier0_plus1_bps > 10_000
+            || policy.max_tier3_bps > 10_000
+        {
+            panic!("bps bounds must not exceed 10000");
+        }
+        if policy.min_tier0_bps > policy.min_tier0_plus1_bps {
+            panic!("min_tier0_bps cannot exceed min_tier0_plus1_bps");
+        }
+        if policy.required_freshness > 2 {
+            panic!("required_freshness must be 0, 1, or 2");
+        }
         env.storage()
             .persistent()
             .set(&DataKey::AssetPolicy(asset.clone()), &policy);
@@ -168,7 +180,7 @@ impl CollateralPolicy {
     ///
     /// Example: 25% Tier0 + 50% Tier1 + 25% Tier2 =
     ///   (2500 * 10000 + 5000 * 9800 + 2500 * 9600) / 10000
-    ///   = 9 850 bps = 98.5% collateral factor
+    ///   = 9 800 bps = 98.0% collateral factor
     pub fn collateral_factor(env: Env, asset: Address) -> u32 {
         if !CollateralPolicy::is_acceptable(env.clone(), asset.clone()) {
             return 0;
@@ -206,7 +218,7 @@ impl CollateralPolicy {
 
     // ── Internal ──────────────────────────────────────────────────────────────
 
-    fn registry(env: &Env) -> CompositionRegistryClient {
+    fn registry(env: &Env) -> CompositionRegistryClient<'_> {
         let addr: Address = env
             .storage()
             .persistent()
@@ -245,7 +257,7 @@ mod tests {
     use super::*;
     use soroban_sdk::{
         testutils::{Address as _, Ledger},
-        Address, Bytes, BytesN, Env, Map,
+        Address, Bytes, BytesN, Env, Map, String,
     };
 
     fn hash(env: &Env, s: u8) -> BytesN<32> { BytesN::from_array(env, &[s; 32]) }
@@ -258,24 +270,31 @@ mod tests {
 
     fn setup(env: &Env) -> World {
         env.mock_all_auths();
+        env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
         let admin = Address::generate(env);
 
-        let dir_id = env.register_contract(None, attestor_directory::AttestorDirectory);
+        let dir_id = env.register(attestor_directory::AttestorDirectory, ());
         let dir = attestor_directory::AttestorDirectoryClient::new(env, &dir_id);
         dir.init(&admin);
+        dir.register_attestor(
+            &String::from_str(&env, "deloitte"),
+            &String::from_str(&env, "Deloitte"),
+            &Bytes::from_slice(env, &[7u8; 32]),
+            &attestor_directory::LicenseClass::BigFour,
+        );
 
-        let reg_id = env.register_contract(None, composition_registry::CompositionRegistry);
+        let reg_id = env.register(composition_registry::CompositionRegistry, ());
         let reg = composition_registry::CompositionRegistryClient::new(env, &reg_id);
         reg.init(&admin, &dir_id);
 
-        let pol_id = env.register_contract(None, CollateralPolicy);
+        let pol_id = env.register(CollateralPolicy, ());
         let policy = CollateralPolicyClient::new(env, &pol_id);
         policy.init(&admin, &reg_id);
 
         let asset = Address::generate(env);
         reg.register_asset(
             &asset,
-            &"circle".into(),
+            &String::from_str(&env, "circle"),
             &composition_registry::FreshnessClass::AttestedMonthly,
         );
 
@@ -292,9 +311,9 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &1_000_000_000_00u128,
-            &"cid1".into(),
+            &String::from_str(&env, "cid1"),
             &hash(env, 1),
-            &"".into(),
+            &String::from_str(&env, ""),
             &hash(env, 2),
         );
     }
@@ -306,8 +325,8 @@ mod tests {
         publish_mixed(&w, &env);
 
         let factor = w.policy.collateral_factor(&w.asset);
-        // 25% * 10000 + 50% * 9800 + 25% * 9600 = 9850
-        assert_eq!(factor, 9_850);
+        // 25% * 10000 + 50% * 9800 + 25% * 9600 = 9800
+        assert_eq!(factor, 9_800);
     }
 
     #[test]
@@ -337,9 +356,9 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &100_000_000u128,
-            &"cid2".into(),
+            &String::from_str(&env, "cid2"),
             &hash(&env, 3),
-            &"".into(),
+            &String::from_str(&env, ""),
             &hash(&env, 4),
         );
 
@@ -371,12 +390,108 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &500_000_000u128,
-            &"cid3".into(),
+            &String::from_str(&env, "cid3"),
             &hash(&env, 5),
-            &"".into(),
+            &String::from_str(&env, ""),
             &hash(&env, 6),
         );
 
         assert_eq!(w.policy.collateral_factor(&w.asset), 10_000);
+    }
+
+    #[test]
+    fn test_min_tier0_and_plus1_constraints() {
+        let env = Env::default();
+        let w = setup(&env);
+        publish_mixed(&w, &env); // T0=2500, T1=5000, T2=2500
+
+        w.policy.set_asset_policy(
+            &w.asset,
+            &AssetPolicy {
+                min_tier0_bps: 3_000,
+                min_tier0_plus1_bps: 7_500,
+                max_tier3_bps: 10_000,
+                required_freshness: 2,
+                require_attestation: false,
+            },
+        );
+        assert!(!w.policy.is_acceptable(&w.asset));
+        assert_eq!(w.policy.collateral_factor(&w.asset), 0);
+
+        w.policy.set_asset_policy(
+            &w.asset,
+            &AssetPolicy {
+                min_tier0_bps: 2_500,
+                min_tier0_plus1_bps: 8_000,
+                max_tier3_bps: 10_000,
+                required_freshness: 2,
+                require_attestation: false,
+            },
+        );
+        assert!(!w.policy.is_acceptable(&w.asset));
+    }
+
+    #[test]
+    fn test_require_attestation_and_daily_freshness() {
+        let env = Env::default();
+        let w = setup(&env);
+        publish_mixed(&w, &env); // unattested, AttestedMonthly
+
+        w.policy.set_asset_policy(
+            &w.asset,
+            &AssetPolicy {
+                min_tier0_bps: 0,
+                min_tier0_plus1_bps: 0,
+                max_tier3_bps: 10_000,
+                required_freshness: 2,
+                require_attestation: true,
+            },
+        );
+        assert!(!w.policy.is_acceptable(&w.asset));
+
+        let mut comp = Map::new(&env);
+        comp.set(0u32, 10_000u32);
+        w.reg.publish_snapshot(
+            &w.asset,
+            &(env.ledger().timestamp() - 30),
+            &comp,
+            &1_000_000_000u128,
+            &String::from_str(&env, "cid-att"),
+            &hash(&env, 9),
+            &String::from_str(&env, "deloitte"),
+            &hash(&env, 10),
+        );
+        assert!(w.policy.is_acceptable(&w.asset));
+        assert_eq!(w.policy.collateral_factor(&w.asset), 10_000);
+
+        // Require Daily freshness (0) — AttestedMonthly asset should be rejected
+        w.policy.set_asset_policy(
+            &w.asset,
+            &AssetPolicy {
+                min_tier0_bps: 0,
+                min_tier0_plus1_bps: 0,
+                max_tier3_bps: 10_000,
+                required_freshness: 0,
+                require_attestation: true,
+            },
+        );
+        assert!(!w.policy.is_acceptable(&w.asset));
+    }
+
+    #[test]
+    #[should_panic(expected = "bps bounds must not exceed 10000")]
+    fn test_invalid_policy_bounds_rejected() {
+        let env = Env::default();
+        let w = setup(&env);
+        w.policy.set_asset_policy(
+            &w.asset,
+            &AssetPolicy {
+                min_tier0_bps: 10_001,
+                min_tier0_plus1_bps: 10_001,
+                max_tier3_bps: 10_000,
+                required_freshness: 2,
+                require_attestation: false,
+            },
+        );
     }
 }

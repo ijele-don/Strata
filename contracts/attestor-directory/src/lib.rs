@@ -29,7 +29,7 @@
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    Address, Bytes, Env, Map, String, Symbol, Vec,
+    Address, Bytes, Env, String, Symbol, Vec,
 };
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
@@ -97,6 +97,12 @@ impl AttestorDirectory {
     ) -> AttestorRecord {
         Self::require_admin(&env);
 
+        if attestor_id.len() == 0 {
+            panic!("attestor_id must not be empty");
+        }
+        if display_name.len() == 0 {
+            panic!("display_name must not be empty");
+        }
         if public_key.len() != 32 {
             panic!("public_key must be 32 bytes (Ed25519)");
         }
@@ -151,6 +157,13 @@ impl AttestorDirectory {
 
     // ── Queries ───────────────────────────────────────────────────────────────
 
+    pub fn get_admin(env: Env) -> Address {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Admin)
+            .expect("not initialised")
+    }
+
     pub fn get_attestor(env: Env, attestor_id: String) -> AttestorRecord {
         env.storage()
             .persistent()
@@ -204,10 +217,10 @@ mod tests {
     use super::*;
     use soroban_sdk::{testutils::Address as _, Address, Bytes, Env, String};
 
-    fn setup(env: &Env) -> (AttestorDirectoryClient, Address) {
+    fn setup(env: &Env) -> (AttestorDirectoryClient<'_>, Address) {
         env.mock_all_auths();
         let admin = Address::generate(env);
-        let cid = env.register_contract(None, AttestorDirectory);
+        let cid = env.register(AttestorDirectory, ());
         let c = AttestorDirectoryClient::new(env, &cid);
         c.init(&admin);
         (c, admin)
@@ -223,14 +236,14 @@ mod tests {
         let (c, _) = setup(&env);
 
         let r = c.register_attestor(
-            &"deloitte".into(),
-            &"Deloitte & Touche".into(),
+            &String::from_str(&env, "deloitte"),
+            &String::from_str(&env, "Deloitte & Touche"),
             &pubkey(&env),
             &LicenseClass::BigFour,
         );
         assert!(r.active);
         assert_eq!(r.license_class, LicenseClass::BigFour);
-        assert!(c.is_active(&"deloitte".into()));
+        assert!(c.is_active(&String::from_str(&env, "deloitte")));
     }
 
     #[test]
@@ -239,13 +252,13 @@ mod tests {
         let (c, _) = setup(&env);
 
         c.register_attestor(
-            &"firm-a".into(),
-            &"Firm A".into(),
+            &String::from_str(&env, "firm-a"),
+            &String::from_str(&env, "Firm A"),
             &pubkey(&env),
             &LicenseClass::CPA,
         );
-        c.revoke_attestor(&"firm-a".into());
-        assert!(!c.is_active(&"firm-a".into()));
+        c.revoke_attestor(&String::from_str(&env, "firm-a"));
+        assert!(!c.is_active(&String::from_str(&env, "firm-a")));
     }
 
     #[test]
@@ -253,9 +266,9 @@ mod tests {
         let env = Env::default();
         let (c, _) = setup(&env);
 
-        c.register_attestor(&"a".into(), &"A".into(), &pubkey(&env), &LicenseClass::CPA);
-        c.register_attestor(&"b".into(), &"B".into(), &pubkey(&env), &LicenseClass::BigFour);
-        c.revoke_attestor(&"a".into());
+        c.register_attestor(&String::from_str(&env, "a"), &String::from_str(&env, "A"), &pubkey(&env), &LicenseClass::CPA);
+        c.register_attestor(&String::from_str(&env, "b"), &String::from_str(&env, "B"), &pubkey(&env), &LicenseClass::BigFour);
+        c.revoke_attestor(&String::from_str(&env, "a"));
 
         let active = c.all_active_attestors();
         assert_eq!(active.len(), 1);
@@ -266,7 +279,48 @@ mod tests {
     fn test_duplicate_id_rejected() {
         let env = Env::default();
         let (c, _) = setup(&env);
-        c.register_attestor(&"dup".into(), &"D".into(), &pubkey(&env), &LicenseClass::CPA);
-        c.register_attestor(&"dup".into(), &"D".into(), &pubkey(&env), &LicenseClass::CPA);
+        c.register_attestor(&String::from_str(&env, "dup"), &String::from_str(&env, "D"), &pubkey(&env), &LicenseClass::CPA);
+        c.register_attestor(&String::from_str(&env, "dup"), &String::from_str(&env, "D"), &pubkey(&env), &LicenseClass::CPA);
+    }
+
+    #[test]
+    #[should_panic(expected = "public_key must be 32 bytes")]
+    fn test_invalid_pubkey_length_rejected() {
+        let env = Env::default();
+        let (c, _) = setup(&env);
+        c.register_attestor(
+            &String::from_str(&env, "bad-key"),
+            &String::from_str(&env, "Bad Key"),
+            &Bytes::from_slice(&env, &[1u8; 16]),
+            &LicenseClass::CPA,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "attestor_id must not be empty")]
+    fn test_empty_attestor_id_rejected() {
+        let env = Env::default();
+        let (c, _) = setup(&env);
+        c.register_attestor(&String::from_str(&env, ""), &String::from_str(&env, "Empty"), &pubkey(&env), &LicenseClass::CPA);
+    }
+
+    #[test]
+    fn test_revoked_attestor_retains_historical_record() {
+        let env = Env::default();
+        let (c, admin) = setup(&env);
+        assert_eq!(c.get_admin(), admin);
+
+        c.register_attestor(
+            &String::from_str(&env, "kpmg"),
+            &String::from_str(&env, "KPMG LLP"),
+            &pubkey(&env),
+            &LicenseClass::BigFour,
+        );
+        c.revoke_attestor(&String::from_str(&env, "kpmg"));
+
+        let record = c.get_attestor(&String::from_str(&env, "kpmg"));
+        assert!(!record.active);
+        assert_eq!(record.license_class, LicenseClass::BigFour);
+        assert_eq!(record.display_name, String::from_str(&env, "KPMG LLP"));
     }
 }
