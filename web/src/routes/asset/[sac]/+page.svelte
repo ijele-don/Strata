@@ -1,7 +1,12 @@
 <script lang="ts">
   import { page } from '$app/stores';
   import { onMount } from 'svelte';
-  import { getSnapshot, getHistory, snapToTierSummary } from '$lib/api';
+  import {
+    computeCollateralFactorBps,
+    getSnapshot,
+    getHistory,
+    snapToTierSummary,
+  } from '$lib/api';
   import type { Snapshot, TierSummary } from '$lib/api';
   import TierBar from '$lib/components/TierBar.svelte';
   import CompositionTable from '$lib/components/CompositionTable.svelte';
@@ -11,6 +16,7 @@
   let latest: Snapshot | null = null;
   let history: Snapshot[] = [];
   let tiers: TierSummary[] = [];
+  let collateralFactorBps = 0;
   let error = '';
 
   onMount(async () => {
@@ -22,6 +28,7 @@
       latest = snap.snapshot;
       history = hist.snapshots;
       tiers = snapToTierSummary(latest);
+      collateralFactorBps = computeCollateralFactorBps(latest);
     } catch (e) {
       error = e instanceof Error ? e.message : 'Could not load snapshot';
     }
@@ -54,6 +61,11 @@
           <span class="badge issuer">Issuer-only</span>
         {/if}
         <span>Total reserve <strong>{usdLabel(latest.totalReserveUsdCents)}</strong></span>
+        <span>
+          Collateral factor
+          <strong>{(collateralFactorBps / 100).toFixed(2)}%</strong>
+          ({collateralFactorBps.toLocaleString('en-US')} bps)
+        </span>
       </div>
     </header>
 
@@ -124,6 +136,11 @@
       </section>
     {/if}
   {/if}
+
+  <footer class="scope-note">
+    Snapshots record accountant opinions or issuer disclosures at a point in time,
+    not proof of underlying asset possession or custody.
+  </footer>
 </main>
 
 <style>
@@ -154,4 +171,11 @@
   .date { font-size: 0.8rem; color: #64748b; white-space: nowrap; width: 7rem; }
   .mini-bar { flex: 1; height: 12px; border-radius: 4px; overflow: hidden; display: flex; }
   .mini-seg { height: 100%; }
+  .scope-note {
+    margin-top: 3rem;
+    padding-top: 1rem;
+    border-top: 1px solid #e2e8f0;
+    font-size: 0.78rem;
+    color: #64748b;
+  }
 </style>

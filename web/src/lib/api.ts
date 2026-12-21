@@ -5,7 +5,10 @@
  * on-chain state. The frontend is read-only.
  */
 
-const BASE = import.meta.env.VITE_API_URL ?? '/api';
+const BASE =
+  (typeof import.meta !== 'undefined' &&
+    (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_URL) ??
+  '/api';
 
 export interface AssetSummary {
   assetSac: string;
@@ -47,6 +50,13 @@ const TIER_META: Record<number, { label: string; color: string }> = {
   3: { label: 'Tier 3 — Variable / Other',          color: '#d97706' },
 };
 
+export const DEFAULT_TIER_WEIGHTS: Record<number, number> = {
+  0: 10_000, // Tier 0 — T+0 cash & overnight repos (100%)
+  1: 9_800,  // Tier 1 — T+1 T-bills & short notes (98%)
+  2: 9_600,  // Tier 2 — T+2 MMF & fund shares (96%)
+  3: 8_500,  // Tier 3 — Variable / other (85%)
+};
+
 export function snapToTierSummary(snap: Snapshot): TierSummary[] {
   const tierBps: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0 };
   for (const e of snap.composition) {
@@ -57,6 +67,23 @@ export function snapToTierSummary(snap: Snapshot): TierSummary[] {
     bps,
     ...TIER_META[Number(t)],
   }));
+}
+
+/**
+ * Mirror `CollateralPolicy.collateral_factor` on-chain integer arithmetic:
+ * floor(sum(tier_share_bps[t] * tier_weight_bps[t]) / 10000).
+ */
+export function computeCollateralFactorBps(
+  snap: Snapshot,
+  weights: Record<number, number> = DEFAULT_TIER_WEIGHTS,
+): number {
+  const tiers = snapToTierSummary(snap);
+  let numerator = 0;
+  for (const t of tiers) {
+    const weight = weights[t.tier] ?? 10_000;
+    numerator += t.bps * weight;
+  }
+  return Math.floor(numerator / 10_000);
 }
 
 async function get<T>(path: string): Promise<T> {

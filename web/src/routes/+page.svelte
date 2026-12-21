@@ -48,6 +48,11 @@
       {/each}
     </div>
   {/if}
+
+  <footer class="scope-note">
+    Snapshots record accountant opinions or issuer disclosures at a point in time,
+    not proof of underlying asset possession or custody.
+  </footer>
 </main>
 
 <style>
@@ -64,5 +69,12 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
     gap: 1.25rem;
+  }
+  .scope-note {
+    margin-top: 3rem;
+    padding-top: 1rem;
+    border-top: 1px solid #e2e8f0;
+    font-size: 0.78rem;
+    color: #64748b;
   }
 </style>

@@ -5,7 +5,7 @@
   const tierLabel = ['T+0', 'T+1', 'T+2', 'Var'];
   const tierColor = ['#1a7a4d', '#2563eb', '#7c3aed', '#d97706'];
 
-  const sorted = [...entries].sort((a, b) => a.ordinal - b.ordinal);
+  $: sorted = [...entries].sort((a, b) => a.ordinal - b.ordinal);
 </script>
 
 <table>
