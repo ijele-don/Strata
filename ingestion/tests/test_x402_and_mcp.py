@@ -3,6 +3,7 @@
 import base64
 import json
 
+import httpx
 from fastapi.testclient import TestClient
 
 from ingestion.src.adapters.stellar_issuers import (
@@ -73,25 +74,76 @@ def test_x402_payment_gate_and_agent_endpoints() -> None:
     assert "X-PAYMENT-REQUIRED" in r_402.headers
 
     # Valid X-PAYMENT receipt -> 200 OK
-    receipt = base64.b64encode(json.dumps({
+    receipt1 = base64.b64encode(json.dumps({
         "network": "stellar:pubnet",
         "payTo": cfg.pay_to,
         "amountStroops": 10_000,
         "txHash": "stellar_x402_tx_123",
     }).encode()).decode()
 
-    r_ok = client.get(f"/agent/risk-report/{usdc_sac}", headers={"X-PAYMENT": receipt})
+    r_ok = client.get(f"/agent/risk-report/{usdc_sac}", headers={"X-PAYMENT": receipt1})
     assert r_ok.status_code == 200
     assert r_ok.json()["riskAction"] == "Normal"
 
+    # Replaying the exact same txHash -> 402 Payment Required
+    r_replay = client.get(f"/agent/risk-report/{usdc_sac}", headers={"X-PAYMENT": receipt1})
+    assert r_replay.status_code == 402
+
+    # Fresh txHash succeeds on /agent/compare
+    receipt2 = base64.b64encode(json.dumps({
+        "network": "stellar:pubnet",
+        "payTo": cfg.pay_to,
+        "amountStroops": 10_000,
+        "txHash": "stellar_x402_tx_456",
+    }).encode()).decode()
+
     r_cmp = client.get(
         f"/agent/compare?assets={usdc_sac},{usde_sac}",
-        headers={"X-PAYMENT": receipt},
+        headers={"X-PAYMENT": receipt2},
     )
     assert r_cmp.status_code == 200
     comparisons = r_cmp.json()["comparisons"]
     assert len(comparisons) == 2
     assert comparisons[1]["riskAction"] == "ThrottleBorrows"
+
+
+def test_x402_horizon_on_chain_verification() -> None:
+    pay_to = "GSTRATAPAYTO000000000000000000000000000000000000000000000"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/transactions/tx_good"):
+            return httpx.Response(200, json={"successful": True})
+        if url.endswith("/transactions/tx_good/operations"):
+            return httpx.Response(200, json={
+                "_embedded": {"records": [{"type": "payment", "to": pay_to, "amount": "0.0020000"}]}
+            })
+        if url.endswith("/transactions/tx_bad"):
+            return httpx.Response(200, json={"successful": False})
+        return httpx.Response(404)
+
+    cfg = X402Config(
+        enabled=True,
+        pay_to=pay_to,
+        network="stellar:pubnet",
+        amount_stroops=10_000,
+        horizon_url="https://horizon.example",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    store = InMemoryStore()
+    client = TestClient(create_app(store=store, x402_config=cfg))
+    client.post("/demo/seed")
+    usdc_sac = "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75"
+
+    bad_hdr = base64.b64encode(json.dumps({
+        "network": "stellar:pubnet", "payTo": pay_to, "amountStroops": 10_000, "txHash": "tx_bad",
+    }).encode()).decode()
+    assert client.get(f"/agent/risk-report/{usdc_sac}", headers={"X-PAYMENT": bad_hdr}).status_code == 402
+
+    good_hdr = base64.b64encode(json.dumps({
+        "network": "stellar:pubnet", "payTo": pay_to, "amountStroops": 10_000, "txHash": "tx_good",
+    }).encode()).decode()
+    assert client.get(f"/agent/risk-report/{usdc_sac}", headers={"X-PAYMENT": good_hdr}).status_code == 200
 
 
 def test_mcp_server_tools_list_and_compare() -> None:

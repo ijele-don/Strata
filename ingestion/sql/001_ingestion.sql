@@ -68,7 +68,11 @@ CREATE INDEX idx_snapshots_asset ON published_snapshots (asset_sac, published_at
 -- Review queue for uncertain ML classifications
 CREATE TABLE review_queue (
     id               BIGSERIAL PRIMARY KEY,
-    document_id      BIGINT NOT NULL REFERENCES source_documents (id),
+    document_id      BIGINT REFERENCES source_documents (id),
+    asset_sac        TEXT NOT NULL DEFAULT '',
+    line_text        TEXT NOT NULL DEFAULT '',
+    predicted_code   TEXT NOT NULL DEFAULT '',
+    confidence       REAL NOT NULL DEFAULT 0,
     reason           TEXT NOT NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     resolved_at      TIMESTAMPTZ,

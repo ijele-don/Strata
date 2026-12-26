@@ -635,7 +635,7 @@ def create_app(
         x_payment: Optional[str] = Header(default=None, alias="X-PAYMENT"),
     ) -> dict:
         """x402-gated AI-agent risk report for a single Stellar asset SAC."""
-        require_x402(x402, f"/agent/risk-report/{asset_sac}", x_payment)
+        await require_x402(x402, f"/agent/risk-report/{asset_sac}", x_payment)
         from mcp.strata_mcp import build_risk_report
 
         report = build_risk_report(db, asset_sac)
@@ -649,7 +649,7 @@ def create_app(
         x_payment: Optional[str] = Header(default=None, alias="X-PAYMENT"),
     ) -> dict:
         """x402-gated AI-agent comparison across multiple Stellar assets."""
-        require_x402(x402, "/agent/compare", x_payment)
+        await require_x402(x402, "/agent/compare", x_payment)
         from mcp.strata_mcp import build_risk_report
 
         sacs = [s.strip() for s in assets.split(",") if s.strip()]

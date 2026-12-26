@@ -626,15 +626,85 @@ class PostgresStore:
         confidence: float,
         reason: str,
     ) -> ReviewItemRecord:
-        raise NotImplementedError("Postgres review_queue requires a source_document row")
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO review_queue (
+                    asset_sac, line_text, predicted_code, confidence, reason
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id, created_at
+                """,
+                (asset_sac, line_text, predicted_code, confidence, reason),
+            )
+            rid, created_at = cur.fetchone()
+        return ReviewItemRecord(
+            id=rid,
+            asset_sac=asset_sac,
+            line_text=line_text,
+            predicted_code=predicted_code,
+            confidence=confidence,
+            reason=reason,
+            created_at=created_at,
+        )
 
     def list_review_items(self, only_pending: bool = True) -> list[ReviewItemRecord]:
-        return []
+        where = "WHERE resolved_at IS NULL" if only_pending else ""
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT id, asset_sac, line_text, predicted_code, confidence,
+                       reason, created_at, resolved_at, resolution
+                FROM review_queue
+                {where}
+                ORDER BY id ASC
+                """
+            )
+            rows = cur.fetchall()
+        return [
+            ReviewItemRecord(
+                id=r[0],
+                asset_sac=r[1],
+                line_text=r[2],
+                predicted_code=r[3],
+                confidence=float(r[4]),
+                reason=r[5],
+                created_at=r[6],
+                resolved_at=r[7],
+                resolution=r[8],
+            )
+            for r in rows
+        ]
 
     def resolve_review_item(
         self, item_id: int, resolved_code: str
     ) -> ReviewItemRecord:
-        raise KeyError(f"Review item {item_id} not found")
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE review_queue
+                SET resolution = %s,
+                    resolved_at = NOW()
+                WHERE id = %s
+                RETURNING id, asset_sac, line_text, predicted_code, confidence,
+                          reason, created_at, resolved_at, resolution
+                """,
+                (resolved_code, item_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise KeyError(f"Review item {item_id} not found")
+        return ReviewItemRecord(
+            id=row[0],
+            asset_sac=row[1],
+            line_text=row[2],
+            predicted_code=row[3],
+            confidence=float(row[4]),
+            reason=row[5],
+            created_at=row[6],
+            resolved_at=row[7],
+            resolution=row[8],
+        )
 
 
 def create_store(database_url: str | None = None) -> SnapshotStore:
