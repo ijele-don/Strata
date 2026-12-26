@@ -15,6 +15,7 @@ composition-registry = { path = "../composition-registry" }
 soroban-sdk = { workspace = true, features = ["testutils"] }
 composition-registry = { path = "../composition-registry", features = ["testutils"] }
 attestor-directory = { path = "../attestor-directory", features = ["testutils"] }
+ed25519-dalek = "2.2.0"
 
 [features]
 testutils = ["soroban-sdk/testutils"]

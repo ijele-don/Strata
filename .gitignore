@@ -1,6 +1,7 @@
 # Rust / Soroban
 target/
 *.wasm
+test_snapshots/
 
 # Python
 __pycache__/

@@ -258,6 +258,7 @@ version = "0.1.0"
 dependencies = [
  "attestor-directory",
  "composition-registry",
+ "ed25519-dalek",
  "soroban-sdk",
 ]
 
@@ -266,6 +267,7 @@ name = "composition-registry"
 version = "0.1.0"
 dependencies = [
  "attestor-directory",
+ "ed25519-dalek",
  "soroban-sdk",
 ]
 

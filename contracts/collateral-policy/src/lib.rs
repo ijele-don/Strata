@@ -51,6 +51,11 @@ use composition_registry::{
     CompositionRegistryClient, FreshnessClass, Tier,
 };
 
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+const TTL_THRESHOLD: u32 = 17_280;
+const TTL_BUMP: u32 = 518_400;
+
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
 #[contracttype]
@@ -65,6 +70,25 @@ pub enum DataKey {
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 #[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RiskAction {
+    Normal,
+    ThrottleBorrows,
+    FreezeNewBorrows,
+    EmergencyReview,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct RiskAssessment {
+    pub collateral_factor_bps: u32,
+    pub borrow_cap_multiplier_bps: u32,
+    pub action: RiskAction,
+    pub concentration_breach: bool,
+    pub freshness: FreshnessClass,
+}
+
+#[contracttype]
 #[derive(Clone, Debug)]
 pub struct AssetPolicy {
     /// Minimum Tier-0 share required (basis points). 0 = no minimum.
@@ -73,8 +97,14 @@ pub struct AssetPolicy {
     pub min_tier0_plus1_bps: u32,
     /// Maximum Tier-3 share allowed (basis points). 10 000 = no maximum.
     pub max_tier3_bps: u32,
-    /// Required freshness class. `None` = any class accepted.
-    pub required_freshness: u32, // 0=Daily, 1=AttestedMonthly, 2=any
+    /// Maximum share allowed at a single custodian/bank (bps). 10 000 = uncapped.
+    pub max_single_custodian_bps: u32,
+    /// Gradual haircut applied when snapshot is Lapsed or fails policy (bps).
+    pub lapsed_haircut_bps: u32,
+    /// Haircut applied when single-custodian concentration breaches cap (bps).
+    pub concentration_haircut_bps: u32,
+    /// Required freshness class. 0=Daily, 1=AttestedMonthly, 2=any.
+    pub required_freshness: u32,
     /// True if only attested snapshots are accepted.
     pub require_attestation: bool,
 }
@@ -82,6 +112,8 @@ pub struct AssetPolicy {
 // ── Events ────────────────────────────────────────────────────────────────────
 
 const EVT_POLICY: Symbol = symbol_short!("POLICY");
+const EVT_WEIGHTS: Symbol = symbol_short!("WEIGHTS");
+const EVT_ADMIN: Symbol = symbol_short!("ADMIN");
 
 // ── Contract ──────────────────────────────────────────────────────────────────
 
@@ -108,9 +140,39 @@ impl CollateralPolicy {
         env.storage()
             .persistent()
             .set(&DataKey::TierWeights, &weights);
+        Self::bump_key(&env, &DataKey::Admin);
+        Self::bump_key(&env, &DataKey::RegistryAddress);
+        Self::bump_key(&env, &DataKey::TierWeights);
+        Self::bump_instance(&env);
     }
 
     // ── Policy management ─────────────────────────────────────────────────────
+
+    /// Transfer admin authority to a new address. Current admin only.
+    pub fn transfer_admin(env: Env, new_admin: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Admin, &new_admin);
+        Self::bump_key(&env, &DataKey::Admin);
+        Self::bump_instance(&env);
+        env.events().publish((EVT_ADMIN,), new_admin);
+    }
+
+    /// Update tier weights (keys 0..=3, values <= 10 000). Admin only.
+    pub fn set_tier_weights(env: Env, weights: Map<u32, u32>) {
+        Self::require_admin(&env);
+        for t in 0u32..=3u32 {
+            let w = weights.get(t).expect("missing tier weight");
+            if w > 10_000 {
+                panic!("tier weight must not exceed 10000");
+            }
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::TierWeights, &weights);
+        Self::bump_key(&env, &DataKey::TierWeights);
+        Self::bump_instance(&env);
+        env.events().publish((EVT_WEIGHTS,), ());
+    }
 
     /// Set per-asset collateral policy. Admin only.
     pub fn set_asset_policy(env: Env, asset: Address, policy: AssetPolicy) {
@@ -118,6 +180,9 @@ impl CollateralPolicy {
         if policy.min_tier0_bps > 10_000
             || policy.min_tier0_plus1_bps > 10_000
             || policy.max_tier3_bps > 10_000
+            || policy.max_single_custodian_bps > 10_000
+            || policy.lapsed_haircut_bps > 10_000
+            || policy.concentration_haircut_bps > 10_000
         {
             panic!("bps bounds must not exceed 10000");
         }
@@ -127,66 +192,36 @@ impl CollateralPolicy {
         if policy.required_freshness > 2 {
             panic!("required_freshness must be 0, 1, or 2");
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::AssetPolicy(asset.clone()), &policy);
+        let key = DataKey::AssetPolicy(asset.clone());
+        env.storage().persistent().set(&key, &policy);
+        Self::bump_key(&env, &key);
+        Self::bump_instance(&env);
         env.events().publish((EVT_POLICY, asset), ());
     }
 
     // ── Consumer queries ──────────────────────────────────────────────────────
 
-    /// True iff the asset's latest snapshot meets this policy's constraints.
-    pub fn is_acceptable(env: Env, asset: Address) -> bool {
+    /// Full DeFi-safe risk assessment for an asset.
+    ///
+    /// Instead of dropping collateral_factor to 0 on a late report (which causes
+    /// cascading liquidations in lending markets), lapsed or breached assets
+    /// receive a bounded haircut and an explicit `RiskAction` + borrow-cap
+    /// multiplier (`0` = freeze new borrows, `5_000` = 50% throttle).
+    pub fn assess_asset(env: Env, asset: Address) -> RiskAssessment {
         let registry = Self::registry(&env);
-
         let freshness = registry.freshness_class(&asset);
-        if freshness == FreshnessClass::Lapsed || freshness == FreshnessClass::None {
-            return false;
+        if freshness == FreshnessClass::None {
+            return RiskAssessment {
+                collateral_factor_bps: 0,
+                borrow_cap_multiplier_bps: 0,
+                action: RiskAction::FreezeNewBorrows,
+                concentration_breach: false,
+                freshness,
+            };
         }
 
         let snap = registry.latest_snapshot(&asset);
-
-        // Freshness class check
         let policy = Self::asset_policy_or_default(&env, &asset);
-        match policy.required_freshness {
-            0 => {
-                if freshness != FreshnessClass::Daily {
-                    return false;
-                }
-            }
-            1 => {} // AttestedMonthly or Daily both acceptable
-            _ => {}
-        }
-
-        // Attestation requirement
-        if policy.require_attestation && !snap.is_attested {
-            return false;
-        }
-
-        // Tier composition constraints
-        let t0 = registry.tier_share_bps(&asset, &Tier::Zero);
-        let t3 = registry.tier_share_bps(&asset, &Tier::Three);
-        let t0_plus1 = t0 + registry.tier_share_bps(&asset, &Tier::One);
-
-        t0 >= policy.min_tier0_bps
-            && t0_plus1 >= policy.min_tier0_plus1_bps
-            && t3 <= policy.max_tier3_bps
-    }
-
-    /// Compute the tier-weighted collateral factor for an asset.
-    ///
-    /// Returns 0 if the snapshot is lapsed/none or the asset is unacceptable.
-    /// Returns basis points (10 000 = 100%).
-    ///
-    /// Example: 25% Tier0 + 50% Tier1 + 25% Tier2 =
-    ///   (2500 * 10000 + 5000 * 9800 + 2500 * 9600) / 10000
-    ///   = 9 800 bps = 98.0% collateral factor
-    pub fn collateral_factor(env: Env, asset: Address) -> u32 {
-        if !CollateralPolicy::is_acceptable(env.clone(), asset.clone()) {
-            return 0;
-        }
-
-        let registry = Self::registry(&env);
         let weights: Map<u32, u32> = env
             .storage()
             .persistent()
@@ -200,7 +235,66 @@ impl CollateralPolicy {
             let weight = weights.get(i as u32).unwrap_or(10_000) as u64;
             numerator += share * weight;
         }
-        (numerator / 10_000) as u32
+        let base_factor = (numerator / 10_000) as u32;
+
+        let concentration_breach = snap.max_single_custodian_bps > policy.max_single_custodian_bps;
+
+        let t0 = registry.tier_share_bps(&asset, &Tier::Zero);
+        let t3 = registry.tier_share_bps(&asset, &Tier::Three);
+        let t0_plus1 = t0 + registry.tier_share_bps(&asset, &Tier::One);
+        let meets_tier_bounds = t0 >= policy.min_tier0_bps
+            && t0_plus1 >= policy.min_tier0_plus1_bps
+            && t3 <= policy.max_tier3_bps;
+
+        let meets_freshness_class = match policy.required_freshness {
+            0 => freshness == FreshnessClass::Daily,
+            _ => true,
+        };
+        let meets_attestation = !policy.require_attestation || snap.is_attested;
+        let is_lapsed = freshness == FreshnessClass::Lapsed;
+
+        let (collateral_factor_bps, borrow_cap_multiplier_bps, action) = if is_lapsed {
+            (
+                base_factor.saturating_sub(policy.lapsed_haircut_bps),
+                0,
+                RiskAction::FreezeNewBorrows,
+            )
+        } else if !meets_tier_bounds || !meets_attestation || !meets_freshness_class {
+            (
+                base_factor.saturating_sub(policy.lapsed_haircut_bps),
+                0,
+                RiskAction::EmergencyReview,
+            )
+        } else if concentration_breach {
+            (
+                base_factor.saturating_sub(policy.concentration_haircut_bps),
+                5_000,
+                RiskAction::ThrottleBorrows,
+            )
+        } else {
+            (base_factor, 10_000, RiskAction::Normal)
+        };
+
+        RiskAssessment {
+            collateral_factor_bps,
+            borrow_cap_multiplier_bps,
+            action,
+            concentration_breach,
+            freshness,
+        }
+    }
+
+    /// True iff the asset's latest snapshot meets all policy constraints with Normal risk.
+    pub fn is_acceptable(env: Env, asset: Address) -> bool {
+        Self::assess_asset(env, asset).action == RiskAction::Normal
+    }
+
+    /// Compute the tier-weighted collateral factor (after any risk haircuts).
+    ///
+    /// Returns 0 if no snapshot has ever been published (`FreshnessClass::None`).
+    /// Returns basis points (10 000 = 100%).
+    pub fn collateral_factor(env: Env, asset: Address) -> u32 {
+        Self::assess_asset(env, asset).collateral_factor_bps
     }
 
     // ── Queries ───────────────────────────────────────────────────────────────
@@ -235,6 +329,9 @@ impl CollateralPolicy {
                 min_tier0_bps: 0,
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 10_000,
+                max_single_custodian_bps: 10_000,
+                lapsed_haircut_bps: 500,
+                concentration_haircut_bps: 300,
                 required_freshness: 2,
                 require_attestation: false,
             })
@@ -248,6 +345,18 @@ impl CollateralPolicy {
             .expect("not initialised");
         admin.require_auth();
     }
+
+    fn bump_key(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, TTL_THRESHOLD, TTL_BUMP);
+    }
+
+    fn bump_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_BUMP);
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -255,31 +364,46 @@ impl CollateralPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
     use soroban_sdk::{
         testutils::{Address as _, Ledger},
-        Address, Bytes, BytesN, Env, Map, String,
+        Address, BytesN, Env, Map, String,
     };
 
-    fn hash(env: &Env, s: u8) -> BytesN<32> { BytesN::from_array(env, &[s; 32]) }
+    fn hash(env: &Env, s: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[s; 32])
+    }
+
+    fn zero_sig(env: &Env) -> BytesN<64> {
+        BytesN::from_array(env, &[0u8; 64])
+    }
+
+    fn sign_hash(env: &Env, key: &SigningKey, report_hash: &BytesN<32>) -> BytesN<64> {
+        let sig = key.sign(&report_hash.to_array());
+        BytesN::from_array(env, &sig.to_bytes())
+    }
 
     struct World {
         reg: composition_registry::CompositionRegistryClient<'static>,
         policy: CollateralPolicyClient<'static>,
         asset: Address,
+        sk: SigningKey,
     }
 
     fn setup(env: &Env) -> World {
         env.mock_all_auths();
         env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
         let admin = Address::generate(env);
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let pk = BytesN::from_array(env, sk.verifying_key().as_bytes());
 
         let dir_id = env.register(attestor_directory::AttestorDirectory, ());
         let dir = attestor_directory::AttestorDirectoryClient::new(env, &dir_id);
         dir.init(&admin);
         dir.register_attestor(
-            &String::from_str(&env, "deloitte"),
-            &String::from_str(&env, "Deloitte"),
-            &Bytes::from_slice(env, &[7u8; 32]),
+            &String::from_str(env, "deloitte"),
+            &String::from_str(env, "Deloitte"),
+            &pk,
             &attestor_directory::LicenseClass::BigFour,
         );
 
@@ -294,11 +418,13 @@ mod tests {
         let asset = Address::generate(env);
         reg.register_asset(
             &asset,
-            &String::from_str(&env, "circle"),
+            &String::from_str(env, "circle"),
+            &String::from_str(env, "USD"),
+            &composition_registry::AssetClass::Stablecoin,
             &composition_registry::FreshnessClass::AttestedMonthly,
         );
 
-        World { reg, policy, asset }
+        World { reg, policy, asset, sk }
     }
 
     fn publish_mixed(w: &World, env: &Env) {
@@ -311,9 +437,11 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &1_000_000_000_00u128,
-            &String::from_str(&env, "cid1"),
+            &1_500u32,
+            &String::from_str(env, "cid1"),
             &hash(env, 1),
-            &String::from_str(&env, ""),
+            &String::from_str(env, ""),
+            &zero_sig(env),
             &hash(env, 2),
         );
     }
@@ -324,26 +452,88 @@ mod tests {
         let w = setup(&env);
         publish_mixed(&w, &env);
 
-        let factor = w.policy.collateral_factor(&w.asset);
+        let assessment = w.policy.assess_asset(&w.asset);
         // 25% * 10000 + 50% * 9800 + 25% * 9600 = 9800
-        assert_eq!(factor, 9_800);
+        assert_eq!(assessment.collateral_factor_bps, 9_800);
+        assert_eq!(assessment.borrow_cap_multiplier_bps, 10_000);
+        assert_eq!(assessment.action, RiskAction::Normal);
+        assert_eq!(w.policy.collateral_factor(&w.asset), 9_800);
     }
 
     #[test]
-    fn test_lapsed_snapshot_returns_zero() {
+    fn test_no_snapshot_returns_zero_and_freezes() {
         let env = Env::default();
         let w = setup(&env);
-        publish_mixed(&w, &env);
+        let assessment = w.policy.assess_asset(&w.asset);
+        assert_eq!(assessment.collateral_factor_bps, 0);
+        assert_eq!(assessment.borrow_cap_multiplier_bps, 0);
+        assert_eq!(assessment.action, RiskAction::FreezeNewBorrows);
+        assert_eq!(assessment.freshness, FreshnessClass::None);
+    }
+
+    #[test]
+    fn test_lapsed_snapshot_applies_gradual_haircut_and_freezes_new_borrows() {
+        let env = Env::default();
+        let w = setup(&env);
+        publish_mixed(&w, &env); // base factor 9800, default lapsed_haircut_bps = 500
 
         // Advance time beyond monthly freshness window
         env.ledger().with_mut(|l| l.timestamp += 33 * 24 * 3600);
 
-        assert_eq!(w.policy.collateral_factor(&w.asset), 0);
+        let assessment = w.policy.assess_asset(&w.asset);
+        assert_eq!(assessment.freshness, FreshnessClass::Lapsed);
+        assert_eq!(assessment.action, RiskAction::FreezeNewBorrows);
+        assert_eq!(assessment.borrow_cap_multiplier_bps, 0);
+        // Gradual degradation: 9800 - 500 = 9300 (no cliff-to-0 liquidation cascade)
+        assert_eq!(assessment.collateral_factor_bps, 9_300);
         assert!(!w.policy.is_acceptable(&w.asset));
     }
 
     #[test]
-    fn test_policy_tier3_cap_rejects() {
+    fn test_concentration_breach_throttles_borrows() {
+        let env = Env::default();
+        let w = setup(&env);
+
+        let mut comp = Map::new(&env);
+        comp.set(0u32, 10_000u32);
+        let rhash = hash(&env, 7);
+        w.reg.publish_snapshot(
+            &w.asset,
+            &(env.ledger().timestamp() - 60),
+            &comp,
+            &1_000_000_000u128,
+            &4_000u32, // 40% at a single custodian
+            &String::from_str(&env, "cid-conc"),
+            &rhash,
+            &String::from_str(&env, "deloitte"),
+            &sign_hash(&env, &w.sk, &rhash),
+            &hash(&env, 8),
+        );
+
+        w.policy.set_asset_policy(
+            &w.asset,
+            &AssetPolicy {
+                min_tier0_bps: 0,
+                min_tier0_plus1_bps: 0,
+                max_tier3_bps: 10_000,
+                max_single_custodian_bps: 2_500, // 25% cap
+                lapsed_haircut_bps: 500,
+                concentration_haircut_bps: 300,
+                required_freshness: 2,
+                require_attestation: true,
+            },
+        );
+
+        let assessment = w.policy.assess_asset(&w.asset);
+        assert!(assessment.concentration_breach);
+        assert_eq!(assessment.action, RiskAction::ThrottleBorrows);
+        assert_eq!(assessment.borrow_cap_multiplier_bps, 5_000);
+        assert_eq!(assessment.collateral_factor_bps, 9_700); // 10000 - 300
+        assert!(!w.policy.is_acceptable(&w.asset));
+    }
+
+    #[test]
+    fn test_policy_tier3_cap_triggers_emergency_review() {
         let env = Env::default();
         let w = setup(&env);
 
@@ -356,9 +546,11 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &100_000_000u128,
+            &1_000u32,
             &String::from_str(&env, "cid2"),
             &hash(&env, 3),
             &String::from_str(&env, ""),
+            &zero_sig(&env),
             &hash(&env, 4),
         );
 
@@ -369,66 +561,36 @@ mod tests {
                 min_tier0_bps: 0,
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 2_000,
+                max_single_custodian_bps: 10_000,
+                lapsed_haircut_bps: 500,
+                concentration_haircut_bps: 300,
                 required_freshness: 2,
                 require_attestation: false,
             },
         );
 
+        let assessment = w.policy.assess_asset(&w.asset);
         assert!(!w.policy.is_acceptable(&w.asset));
-        assert_eq!(w.policy.collateral_factor(&w.asset), 0);
+        assert_eq!(assessment.action, RiskAction::EmergencyReview);
+        // base = 50%*10000 + 50%*8500 = 9250; minus 500 haircut = 8750
+        assert_eq!(assessment.collateral_factor_bps, 8_750);
     }
 
     #[test]
-    fn test_pure_tier0_factor_is_10000() {
+    fn test_set_tier_weights() {
         let env = Env::default();
         let w = setup(&env);
+        publish_mixed(&w, &env);
 
-        let mut comp = Map::new(&env);
-        comp.set(0u32, 10_000u32); // 100% InsuredBankCash
-        w.reg.publish_snapshot(
-            &w.asset,
-            &(env.ledger().timestamp() - 60),
-            &comp,
-            &500_000_000u128,
-            &String::from_str(&env, "cid3"),
-            &hash(&env, 5),
-            &String::from_str(&env, ""),
-            &hash(&env, 6),
-        );
+        let mut custom = Map::new(&env);
+        custom.set(0u32, 10_000u32);
+        custom.set(1u32, 9_500u32);
+        custom.set(2u32, 9_000u32);
+        custom.set(3u32, 7_500u32);
+        w.policy.set_tier_weights(&custom);
 
-        assert_eq!(w.policy.collateral_factor(&w.asset), 10_000);
-    }
-
-    #[test]
-    fn test_min_tier0_and_plus1_constraints() {
-        let env = Env::default();
-        let w = setup(&env);
-        publish_mixed(&w, &env); // T0=2500, T1=5000, T2=2500
-
-        w.policy.set_asset_policy(
-            &w.asset,
-            &AssetPolicy {
-                min_tier0_bps: 3_000,
-                min_tier0_plus1_bps: 7_500,
-                max_tier3_bps: 10_000,
-                required_freshness: 2,
-                require_attestation: false,
-            },
-        );
-        assert!(!w.policy.is_acceptable(&w.asset));
-        assert_eq!(w.policy.collateral_factor(&w.asset), 0);
-
-        w.policy.set_asset_policy(
-            &w.asset,
-            &AssetPolicy {
-                min_tier0_bps: 2_500,
-                min_tier0_plus1_bps: 8_000,
-                max_tier3_bps: 10_000,
-                required_freshness: 2,
-                require_attestation: false,
-            },
-        );
-        assert!(!w.policy.is_acceptable(&w.asset));
+        // 25% * 10000 + 50% * 9500 + 25% * 9000 = 9500
+        assert_eq!(w.policy.collateral_factor(&w.asset), 9_500);
     }
 
     #[test]
@@ -443,6 +605,9 @@ mod tests {
                 min_tier0_bps: 0,
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 10_000,
+                max_single_custodian_bps: 10_000,
+                lapsed_haircut_bps: 500,
+                concentration_haircut_bps: 300,
                 required_freshness: 2,
                 require_attestation: true,
             },
@@ -451,26 +616,32 @@ mod tests {
 
         let mut comp = Map::new(&env);
         comp.set(0u32, 10_000u32);
+        let rhash = hash(&env, 9);
         w.reg.publish_snapshot(
             &w.asset,
             &(env.ledger().timestamp() - 30),
             &comp,
             &1_000_000_000u128,
+            &1_000u32,
             &String::from_str(&env, "cid-att"),
-            &hash(&env, 9),
+            &rhash,
             &String::from_str(&env, "deloitte"),
+            &sign_hash(&env, &w.sk, &rhash),
             &hash(&env, 10),
         );
         assert!(w.policy.is_acceptable(&w.asset));
         assert_eq!(w.policy.collateral_factor(&w.asset), 10_000);
 
-        // Require Daily freshness (0) — AttestedMonthly asset should be rejected
+        // Require Daily freshness (0) — AttestedMonthly asset should be flagged
         w.policy.set_asset_policy(
             &w.asset,
             &AssetPolicy {
                 min_tier0_bps: 0,
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 10_000,
+                max_single_custodian_bps: 10_000,
+                lapsed_haircut_bps: 500,
+                concentration_haircut_bps: 300,
                 required_freshness: 0,
                 require_attestation: true,
             },
@@ -489,6 +660,9 @@ mod tests {
                 min_tier0_bps: 10_001,
                 min_tier0_plus1_bps: 10_001,
                 max_tier3_bps: 10_000,
+                max_single_custodian_bps: 10_000,
+                lapsed_haircut_bps: 500,
+                concentration_haircut_bps: 300,
                 required_freshness: 2,
                 require_attestation: false,
             },

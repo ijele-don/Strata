@@ -43,17 +43,20 @@
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    Address, BytesN, Env, Map, String, Symbol, Vec,
+    Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
 };
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
+const TAXONOMY_VERSION: u32 = 2;
 const TOTAL_BPS: u32 = 10_000;
 const MAX_CATEGORIES: u32 = 16;
-const MAX_CATEGORY_ORDINAL: u32 = 10;
+const MAX_CATEGORY_ORDINAL: u32 = 13;
 const DAILY_FRESHNESS_SECS: u64 = 26 * 3600;        // 26h grace
 const MONTHLY_FRESHNESS_SECS: u64 = 32 * 24 * 3600; // 32-day grace
 const MAX_HISTORY: u32 = 24;                          // snapshots retained per asset
+const TTL_THRESHOLD: u32 = 17_280;                    // ~1 day at 5s ledgers
+const TTL_BUMP: u32 = 518_400;                        // ~30 days at 5s ledgers
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -70,25 +73,38 @@ pub enum DataKey {
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-/// Canonical reserve category codes (taxonomy v1).
+/// Canonical reserve category codes (taxonomy v2).
 #[contracttype]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Category {
-    // Tier 0
-    InsuredBankCash,
-    ReposOvernight,
-    // Tier 1
-    TBillShort,
-    NoteShort,
-    // Tier 2
-    MMFGovt,
-    MMFPrime,
-    TokenizedFundShare,
-    // Tier 3
-    TimeDeposits,
-    CommercialPaper,
-    Corporate,
-    Other,
+    // Tier 0 (T+0)
+    InsuredBankCash,    // 0
+    ReposOvernight,     // 1
+    // Tier 1 (T+1)
+    TBillShort,         // 2
+    NoteShort,          // 3
+    // Tier 2 (T+2 / gated)
+    MMFGovt,            // 4
+    MMFPrime,           // 5
+    TokenizedFundShare, // 6
+    // Tier 3 (Variable / other)
+    TimeDeposits,       // 7
+    CommercialPaper,    // 8
+    Corporate,          // 9
+    Other,              // 10
+    // Taxonomy v2 additions (multi-currency, anchors, uninsured bank risk)
+    SovereignBillShort, // 11 (Tier 1)
+    CentralBankDeposit, // 12 (Tier 0)
+    UninsuredBankCash,  // 13 (Tier 2)
+}
+
+/// Asset classification for Stellar ecosystem coverage.
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AssetClass {
+    Stablecoin,
+    TokenizedFund,
+    RegionalAnchor,
 }
 
 /// Settlement tier — the consumer-facing aggregation.
@@ -117,6 +133,8 @@ pub enum FreshnessClass {
 pub struct AssetConfig {
     pub asset: Address,
     pub issuer_id: String,
+    pub currency: String,
+    pub asset_class: AssetClass,
     pub covenant_class: FreshnessClass,
     pub registered_at: u64,
     pub active: bool,
@@ -126,6 +144,8 @@ pub struct AssetConfig {
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct CompositionSnapshot {
+    /// Taxonomy version used to interpret category ordinals.
+    pub taxonomy_version: u32,
     /// Unix timestamp of the report's `as_of` date (not the publish time).
     pub as_of: u64,
     /// Unix timestamp when this snapshot was published on-chain.
@@ -134,13 +154,16 @@ pub struct CompositionSnapshot {
     pub composition: Map<u32, u32>, // u32 key = Category ordinal
     /// Total reserve in USD cents (avoids float; 100 = $1.00).
     pub total_reserve_usd_cents: u128,
+    /// Largest single-custodian/bank concentration in bps (0..=10 000).
+    pub max_single_custodian_bps: u32,
     /// IPFS CID of the source report (content-addressed).
     pub report_cid: String,
     /// SHA-256 of the canonical snapshot JSON — independent tamper check.
     pub report_hash: BytesN<32>,
     /// ID of the attestor from AttestorDirectory (empty = issuer-only).
     pub attestor_id: String,
-    /// True iff the attestor_id refers to a non-Issuer class registered attestor.
+    /// True iff the attestor_id refers to a non-Issuer class registered attestor
+    /// whose Ed25519 signature over `report_hash` was verified on-chain.
     pub is_attested: bool,
     /// Issuer-signed payload hash (32 bytes).
     pub issuer_sig_hash: BytesN<32>,
@@ -169,37 +192,49 @@ impl CompositionRegistry {
         env.storage()
             .persistent()
             .set(&DataKey::AllAssets, &Vec::<Address>::new(&env));
+        Self::bump_key(&env, &DataKey::Admin);
+        Self::bump_key(&env, &DataKey::DirectoryAddress);
+        Self::bump_key(&env, &DataKey::AllAssets);
+        Self::bump_instance(&env);
+    }
+
+    pub fn taxonomy_version(_env: Env) -> u32 {
+        TAXONOMY_VERSION
     }
 
     // ── Asset registration ────────────────────────────────────────────────────
 
-    /// Register a stablecoin asset for composition tracking. Admin only.
+    /// Register a stablecoin, tokenized fund, or regional anchor for tracking. Admin only.
     pub fn register_asset(
         env: Env,
         asset: Address,
         issuer_id: String,
+        currency: String,
+        asset_class: AssetClass,
         covenant_class: FreshnessClass,
     ) -> AssetConfig {
         Self::require_admin(&env);
 
-        if env
-            .storage()
-            .persistent()
-            .has(&DataKey::AssetConfig(asset.clone()))
-        {
+        if currency.len() == 0 {
+            panic!("currency must not be empty");
+        }
+
+        let cfg_key = DataKey::AssetConfig(asset.clone());
+        if env.storage().persistent().has(&cfg_key) {
             panic!("asset already registered");
         }
 
         let config = AssetConfig {
             asset: asset.clone(),
             issuer_id,
+            currency,
+            asset_class,
             covenant_class,
             registered_at: env.ledger().timestamp(),
             active: true,
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::AssetConfig(asset.clone()), &config);
+        env.storage().persistent().set(&cfg_key, &config);
+        Self::bump_key(&env, &cfg_key);
 
         let mut all: Vec<Address> = env
             .storage()
@@ -208,6 +243,8 @@ impl CompositionRegistry {
             .unwrap_or(Vec::new(&env));
         all.push_back(asset.clone());
         env.storage().persistent().set(&DataKey::AllAssets, &all);
+        Self::bump_key(&env, &DataKey::AllAssets);
+        Self::bump_instance(&env);
 
         env.events().publish((EVT_ASSET, asset), ());
         config
@@ -216,15 +253,16 @@ impl CompositionRegistry {
     /// Activate or deactivate a registered asset. Admin only.
     pub fn set_asset_active(env: Env, asset: Address, active: bool) {
         Self::require_admin(&env);
+        let cfg_key = DataKey::AssetConfig(asset.clone());
         let mut config: AssetConfig = env
             .storage()
             .persistent()
-            .get(&DataKey::AssetConfig(asset.clone()))
+            .get(&cfg_key)
             .expect("asset not registered");
         config.active = active;
-        env.storage()
-            .persistent()
-            .set(&DataKey::AssetConfig(asset), &config);
+        env.storage().persistent().set(&cfg_key, &config);
+        Self::bump_key(&env, &cfg_key);
+        Self::bump_instance(&env);
     }
 
     /// Return the configuration for a registered asset.
@@ -237,28 +275,25 @@ impl CompositionRegistry {
 
     // ── Snapshot publication ──────────────────────────────────────────────────
 
-    /// Publish a composition snapshot. Called by the relay (admin-keyed oracle).
+    /// Publish a composition snapshot.
     ///
-    /// Validation invariants (all enforced before writing to storage):
-    ///   1. All category keys ⊆ canonical set.
-    ///   2. Shares sum to exactly TOTAL_BPS (10 000).
-    ///   3. `as_of` is not in the future and not more than 32 days old.
-    ///   4. `attestor_id` is non-empty only if that ID is an active registered attestor.
-    ///   5. `total_reserve_usd_cents` > 0.
-    ///   6. `report_hash` is 32 non-zero bytes.
+    /// Attested snapshots carrying a valid Ed25519 signature over `report_hash`
+    /// from an active non-Issuer attestor in `AttestorDirectory` can be
+    /// submitted permissionlessly. Unattested (issuer-only) snapshots require
+    /// admin authorization.
     pub fn publish_snapshot(
         env: Env,
         asset: Address,
         as_of: u64,
         composition: Map<u32, u32>,
         total_reserve_usd_cents: u128,
+        max_single_custodian_bps: u32,
         report_cid: String,
         report_hash: BytesN<32>,
         attestor_id: String,
+        attestor_sig: BytesN<64>,
         issuer_sig_hash: BytesN<32>,
     ) -> CompositionSnapshot {
-        Self::require_admin(&env);
-
         // 1 — asset must be registered and active
         let config: AssetConfig = env
             .storage()
@@ -269,7 +304,7 @@ impl CompositionRegistry {
             panic!("asset is not active");
         }
 
-        // 2 — as_of sanity
+        // 2 — as_of sanity & monotonic replay protection
         let now = env.ledger().timestamp();
         if as_of > now {
             panic!("as_of is in the future");
@@ -277,10 +312,22 @@ impl CompositionRegistry {
         if now - as_of > MONTHLY_FRESHNESS_SECS + 2 * 24 * 3600 {
             panic!("as_of is too far in the past");
         }
+        if let Some(prev) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, CompositionSnapshot>(&DataKey::LatestSnapshot(asset.clone()))
+        {
+            if as_of <= prev.as_of {
+                panic!("as_of must be newer than latest snapshot");
+            }
+        }
 
-        // 3 — composition bps invariant & canonical keys
+        // 3 — composition bps invariant, canonical keys, & concentration bound
         if composition.len() == 0 || composition.len() > MAX_CATEGORIES {
             panic!("composition must have 1–16 category entries");
+        }
+        if max_single_custodian_bps > TOTAL_BPS {
+            panic!("max_single_custodian_bps must not exceed 10000");
         }
         let mut total_bps: u32 = 0;
         for (key, bps) in composition.iter() {
@@ -306,7 +353,7 @@ impl CompositionRegistry {
             panic!("report_hash must be non-zero");
         }
 
-        // 5 — attestor
+        // 5 — attestor Ed25519 signature verification (or admin fallback for issuer-only)
         let dir_addr: Address = env
             .storage()
             .persistent()
@@ -319,16 +366,26 @@ impl CompositionRegistry {
             if !record.active {
                 panic!("attestor_id is not an active registered attestor");
             }
-            record.license_class != attestor_directory::LicenseClass::Issuer
+            let msg = Bytes::from_slice(&env, &report_hash.to_array());
+            env.crypto()
+                .ed25519_verify(&record.public_key, &msg, &attestor_sig);
+            let attested = record.license_class != attestor_directory::LicenseClass::Issuer;
+            if !attested {
+                Self::require_admin(&env);
+            }
+            attested
         } else {
+            Self::require_admin(&env);
             false
         };
 
         let snapshot = CompositionSnapshot {
+            taxonomy_version: TAXONOMY_VERSION,
             as_of,
             published_at: now,
             composition,
             total_reserve_usd_cents,
+            max_single_custodian_bps,
             report_cid: report_cid.clone(),
             report_hash,
             attestor_id,
@@ -337,14 +394,15 @@ impl CompositionRegistry {
         };
 
         // Store latest and append to history (capped at MAX_HISTORY)
-        env.storage()
-            .persistent()
-            .set(&DataKey::LatestSnapshot(asset.clone()), &snapshot);
+        let latest_key = DataKey::LatestSnapshot(asset.clone());
+        env.storage().persistent().set(&latest_key, &snapshot);
+        Self::bump_key(&env, &latest_key);
 
+        let hist_key = DataKey::SnapshotHistory(asset.clone());
         let mut history: Vec<CompositionSnapshot> = env
             .storage()
             .persistent()
-            .get(&DataKey::SnapshotHistory(asset.clone()))
+            .get(&hist_key)
             .unwrap_or(Vec::new(&env));
         history.push_back(snapshot.clone());
         if history.len() > MAX_HISTORY {
@@ -355,9 +413,9 @@ impl CompositionRegistry {
             }
             history = trimmed;
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::SnapshotHistory(asset.clone()), &history);
+        env.storage().persistent().set(&hist_key, &history);
+        Self::bump_key(&env, &hist_key);
+        Self::bump_instance(&env);
 
         env.events().publish((EVT_SNAPSHOT, asset), report_cid);
         snapshot
@@ -402,8 +460,21 @@ impl CompositionRegistry {
         snap.composition.get(category).unwrap_or(0)
     }
 
+    /// Returns the largest single-custodian concentration (bps) in the latest snapshot.
+    pub fn max_custodian_bps(env: Env, asset: Address) -> u32 {
+        let snap: CompositionSnapshot = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LatestSnapshot(asset))
+            .expect("no snapshot for this asset");
+        snap.max_single_custodian_bps
+    }
+
     /// Returns the freshness class of the latest snapshot for an asset.
     /// Consumers MUST call this before trusting the composition data.
+    ///
+    /// Age is measured from `as_of` (the report date) rather than `published_at`
+    /// so re-publishing an old report cannot spoof freshness.
     pub fn freshness_class(env: Env, asset: Address) -> FreshnessClass {
         let config: AssetConfig = env
             .storage()
@@ -419,7 +490,7 @@ impl CompositionRegistry {
         match snap {
             None => FreshnessClass::None,
             Some(s) => {
-                let age = env.ledger().timestamp().saturating_sub(s.published_at);
+                let age = env.ledger().timestamp().saturating_sub(s.as_of);
                 match config.covenant_class {
                     FreshnessClass::Daily => {
                         if age <= DAILY_FRESHNESS_SECS {
@@ -452,19 +523,19 @@ impl CompositionRegistry {
 
     /// Aggregate bps for all categories in a given tier.
     fn compute_tier_bps(composition: &Map<u32, u32>, tier: Tier) -> u32 {
-        // Tier membership by Category ordinal:
-        // Tier0: 0 (InsuredBankCash), 1 (ReposOvernight)
-        // Tier1: 2 (TBillShort), 3 (NoteShort)
-        // Tier2: 4 (MMFGovt), 5 (MMFPrime), 6 (TokenizedFundShare)
-        // Tier3: 7..=10 (TimeDeposits, CP, Corporate, Other)
-        let (lo, hi): (u32, u32) = match tier {
-            Tier::Zero => (0, 1),
-            Tier::One => (2, 3),
-            Tier::Two => (4, 6),
-            Tier::Three => (7, 10),
+        // Tier membership by Category ordinal (taxonomy v2):
+        // Tier0: 0 (InsuredBankCash), 1 (ReposOvernight), 12 (CentralBankDeposit)
+        // Tier1: 2 (TBillShort), 3 (NoteShort), 11 (SovereignBillShort)
+        // Tier2: 4 (MMFGovt), 5 (MMFPrime), 6 (TokenizedFundShare), 13 (UninsuredBankCash)
+        // Tier3: 7 (TimeDeposits), 8 (CommercialPaper), 9 (Corporate), 10 (Other)
+        let keys: &[u32] = match tier {
+            Tier::Zero => &[0, 1, 12],
+            Tier::One => &[2, 3, 11],
+            Tier::Two => &[4, 5, 6, 13],
+            Tier::Three => &[7, 8, 9, 10],
         };
         let mut total: u32 = 0;
-        for key in lo..=hi {
+        for &key in keys {
             total += composition.get(key).unwrap_or(0);
         }
         total
@@ -478,6 +549,18 @@ impl CompositionRegistry {
             .expect("not initialised");
         admin.require_auth();
     }
+
+    fn bump_key(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, TTL_THRESHOLD, TTL_BUMP);
+    }
+
+    fn bump_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_BUMP);
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -485,26 +568,43 @@ impl CompositionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
     use soroban_sdk::{
         testutils::{Address as _, Ledger},
-        Address, Bytes, BytesN, Env, Map,
+        Address, BytesN, Env, Map,
     };
 
-    fn hash(env: &Env, s: u8) -> BytesN<32> { BytesN::from_array(env, &[s; 32]) }
+    fn hash(env: &Env, s: u8) -> BytesN<32> {
+        BytesN::from_array(env, &[s; 32])
+    }
 
-    fn setup_registry(env: &Env) -> (CompositionRegistryClient<'_>, Address, Address) {
+    fn zero_sig(env: &Env) -> BytesN<64> {
+        BytesN::from_array(env, &[0u8; 64])
+    }
+
+    fn attestor_keypair() -> SigningKey {
+        SigningKey::from_bytes(&[42u8; 32])
+    }
+
+    fn sign_hash(env: &Env, key: &SigningKey, report_hash: &BytesN<32>) -> BytesN<64> {
+        let sig = key.sign(&report_hash.to_array());
+        BytesN::from_array(env, &sig.to_bytes())
+    }
+
+    fn setup_registry(env: &Env) -> (CompositionRegistryClient<'_>, Address, Address, SigningKey) {
         env.mock_all_auths();
         env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
         let admin = Address::generate(env);
+        let sk = attestor_keypair();
+        let pk = BytesN::from_array(env, sk.verifying_key().as_bytes());
 
-        // Wire a stub AttestorDirectory
         let dir_id = env.register(attestor_directory::AttestorDirectory, ());
         let dir = attestor_directory::AttestorDirectoryClient::new(env, &dir_id);
         dir.init(&admin);
         dir.register_attestor(
-            &String::from_str(&env, "deloitte"),
-            &String::from_str(&env, "Deloitte"),
-            &Bytes::from_slice(env, &[7u8; 32]),
+            &String::from_str(env, "deloitte"),
+            &String::from_str(env, "Deloitte"),
+            &pk,
             &attestor_directory::LicenseClass::BigFour,
         );
 
@@ -513,9 +613,15 @@ mod tests {
         reg.init(&admin, &dir_id);
 
         let asset = Address::generate(env);
-        reg.register_asset(&asset, &String::from_str(&env, "circle"), &FreshnessClass::AttestedMonthly);
+        reg.register_asset(
+            &asset,
+            &String::from_str(env, "circle"),
+            &String::from_str(env, "USD"),
+            &AssetClass::Stablecoin,
+            &FreshnessClass::AttestedMonthly,
+        );
 
-        (reg, admin, asset)
+        (reg, admin, asset, sk)
     }
 
     fn composition_all_cash(env: &Env) -> Map<u32, u32> {
@@ -535,19 +641,27 @@ mod tests {
     #[test]
     fn test_publish_and_query_tier_bps() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, sk) = setup_registry(&env);
+        let rhash = hash(&env, 1);
+        let sig = sign_hash(&env, &sk, &rhash);
 
-        reg.publish_snapshot(
+        let snap = reg.publish_snapshot(
             &asset,
             &(env.ledger().timestamp() - 100),
             &composition_mixed(&env),
             &1_000_000_000_00u128, // $1B
+            &1_500u32,
             &String::from_str(&env, "bafybeicid123"),
-            &hash(&env, 1),
+            &rhash,
             &String::from_str(&env, "deloitte"),
+            &sig,
             &hash(&env, 2),
         );
 
+        assert!(snap.is_attested);
+        assert_eq!(snap.taxonomy_version, 2);
+        assert_eq!(reg.taxonomy_version(), 2);
+        assert_eq!(reg.max_custodian_bps(&asset), 1_500);
         assert_eq!(reg.tier_share_bps(&asset, &Tier::Zero), 2_500);
         assert_eq!(reg.tier_share_bps(&asset, &Tier::One), 5_000);
         assert_eq!(reg.tier_share_bps(&asset, &Tier::Two), 2_500);
@@ -559,18 +673,143 @@ mod tests {
     }
 
     #[test]
+    fn test_permissionless_attested_publish_without_admin_auth() {
+        let env = Env::default();
+        let (reg, _, asset, sk) = setup_registry(&env);
+
+        // Clear mocked auths — an attested snapshot with a valid Ed25519
+        // signature should succeed without admin auth.
+        env.set_auths(&[]);
+        let rhash = hash(&env, 9);
+        let sig = sign_hash(&env, &sk, &rhash);
+
+        let snap = reg.publish_snapshot(
+            &asset,
+            &(env.ledger().timestamp() - 60),
+            &composition_all_cash(&env),
+            &500_000_000_00u128,
+            &2_000u32,
+            &String::from_str(&env, "bafybeicid_perm"),
+            &rhash,
+            &String::from_str(&env, "deloitte"),
+            &sig,
+            &hash(&env, 2),
+        );
+        assert!(snap.is_attested);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_forged_attestor_signature_rejected() {
+        let env = Env::default();
+        let (reg, _, asset, _sk) = setup_registry(&env);
+        let wrong_sk = SigningKey::from_bytes(&[99u8; 32]);
+        let rhash = hash(&env, 11);
+        let bad_sig = sign_hash(&env, &wrong_sk, &rhash);
+
+        reg.publish_snapshot(
+            &asset,
+            &(env.ledger().timestamp() - 60),
+            &composition_all_cash(&env),
+            &500_000_000_00u128,
+            &2_000u32,
+            &String::from_str(&env, "bafybeicid_bad"),
+            &rhash,
+            &String::from_str(&env, "deloitte"),
+            &bad_sig,
+            &hash(&env, 2),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "as_of must be newer than latest snapshot")]
+    fn test_replay_older_as_of_rejected() {
+        let env = Env::default();
+        let (reg, _, asset, sk) = setup_registry(&env);
+        let t1 = env.ledger().timestamp() - 100;
+        let r1 = hash(&env, 1);
+        reg.publish_snapshot(
+            &asset,
+            &t1,
+            &composition_all_cash(&env),
+            &100_000_000u128,
+            &1_000u32,
+            &String::from_str(&env, "cid1"),
+            &r1,
+            &String::from_str(&env, "deloitte"),
+            &sign_hash(&env, &sk, &r1),
+            &hash(&env, 2),
+        );
+
+        let r2 = hash(&env, 2);
+        reg.publish_snapshot(
+            &asset,
+            &t1, // same timestamp -> replay rejected
+            &composition_all_cash(&env),
+            &100_000_000u128,
+            &1_000u32,
+            &String::from_str(&env, "cid2"),
+            &r2,
+            &String::from_str(&env, "deloitte"),
+            &sign_hash(&env, &sk, &r2),
+            &hash(&env, 3),
+        );
+    }
+
+    #[test]
+    fn test_taxonomy_v2_categories_and_anchor_metadata() {
+        let env = Env::default();
+        let (reg, _, _, _) = setup_registry(&env);
+        let brl_anchor = Address::generate(&env);
+        let cfg = reg.register_asset(
+            &brl_anchor,
+            &String::from_str(&env, "brla-anchor"),
+            &String::from_str(&env, "BRL"),
+            &AssetClass::RegionalAnchor,
+            &FreshnessClass::Daily,
+        );
+        assert_eq!(cfg.currency, String::from_str(&env, "BRL"));
+        assert_eq!(cfg.asset_class, AssetClass::RegionalAnchor);
+
+        let mut comp = Map::new(&env);
+        comp.set(12u32, 3_000u32); // CentralBankDeposit -> Tier 0
+        comp.set(11u32, 5_000u32); // SovereignBillShort -> Tier 1
+        comp.set(13u32, 2_000u32); // UninsuredBankCash  -> Tier 2
+
+        reg.publish_snapshot(
+            &brl_anchor,
+            &(env.ledger().timestamp() - 60),
+            &comp,
+            &50_000_000_00u128,
+            &3_500u32,
+            &String::from_str(&env, "bafybeibrl"),
+            &hash(&env, 5),
+            &String::from_str(&env, ""),
+            &zero_sig(&env),
+            &hash(&env, 6),
+        );
+
+        assert_eq!(reg.tier_share_bps(&brl_anchor, &Tier::Zero), 3_000);
+        assert_eq!(reg.tier_share_bps(&brl_anchor, &Tier::One), 5_000);
+        assert_eq!(reg.tier_share_bps(&brl_anchor, &Tier::Two), 2_000);
+        assert_eq!(reg.max_custodian_bps(&brl_anchor), 3_500);
+    }
+
+    #[test]
     fn test_unattested_snapshot_accepted_with_flag() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, _) = setup_registry(&env);
 
         let snap = reg.publish_snapshot(
             &asset,
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &500_000_000_00u128,
+            &2_000u32,
             &String::from_str(&env, "bafybeicid999"),
             &hash(&env, 3),
             &String::from_str(&env, ""), // issuer-only
+            &zero_sig(&env),
             &hash(&env, 4),
         );
         assert!(!snap.is_attested);
@@ -580,7 +819,7 @@ mod tests {
     #[should_panic(expected = "must sum to exactly 10000 bps")]
     fn test_bps_invariant_enforced() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, _) = setup_registry(&env);
 
         let mut bad = Map::new(&env);
         bad.set(0u32, 9_000u32); // only 90%
@@ -589,9 +828,11 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &bad,
             &100_000_000u128,
+            &1_000u32,
             &String::from_str(&env, "bafycid"),
             &hash(&env, 5),
             &String::from_str(&env, ""),
+            &zero_sig(&env),
             &hash(&env, 6),
         );
     }
@@ -603,13 +844,16 @@ mod tests {
         env.mock_all_auths();
         env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
         let admin = Address::generate(&env);
+        let sk = attestor_keypair();
+        let pk = BytesN::from_array(&env, sk.verifying_key().as_bytes());
 
         let dir_id = env.register(attestor_directory::AttestorDirectory, ());
         let dir = attestor_directory::AttestorDirectoryClient::new(&env, &dir_id);
         dir.init(&admin);
         dir.register_attestor(
-            &String::from_str(&env, "firm-x"), &String::from_str(&env, "X"),
-            &Bytes::from_slice(&env, &[9u8; 32]),
+            &String::from_str(&env, "firm-x"),
+            &String::from_str(&env, "X"),
+            &pk,
             &attestor_directory::LicenseClass::CPA,
         );
         dir.revoke_attestor(&String::from_str(&env, "firm-x"));
@@ -618,29 +862,45 @@ mod tests {
         let reg = CompositionRegistryClient::new(&env, &reg_id);
         reg.init(&admin, &dir_id);
         let asset = Address::generate(&env);
-        reg.register_asset(&asset, &String::from_str(&env, "issuer"), &FreshnessClass::AttestedMonthly);
+        reg.register_asset(
+            &asset,
+            &String::from_str(&env, "issuer"),
+            &String::from_str(&env, "USD"),
+            &AssetClass::Stablecoin,
+            &FreshnessClass::AttestedMonthly,
+        );
 
+        let rhash = hash(&env, 7);
         reg.publish_snapshot(
-            &asset, &(env.ledger().timestamp() - 100),
-            &composition_all_cash(&env), &100_000_000u128,
-            &String::from_str(&env, "cid"), &hash(&env, 7), &String::from_str(&env, "firm-x"), &hash(&env, 8),
+            &asset,
+            &(env.ledger().timestamp() - 100),
+            &composition_all_cash(&env),
+            &100_000_000u128,
+            &1_000u32,
+            &String::from_str(&env, "cid"),
+            &rhash,
+            &String::from_str(&env, "firm-x"),
+            &sign_hash(&env, &sk, &rhash),
+            &hash(&env, 8),
         );
     }
 
     #[test]
     fn test_history_capped_at_max() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, _) = setup_registry(&env);
 
         for i in 0..(MAX_HISTORY + 2) {
             reg.publish_snapshot(
                 &asset,
-                &(env.ledger().timestamp() - 100 - i as u64),
+                &(env.ledger().timestamp() - 1000 + i as u64),
                 &composition_all_cash(&env),
                 &100_000_000u128,
+                &1_000u32,
                 &String::from_str(&env, "cid"),
                 &hash(&env, ((i % 254) + 1) as u8),
                 &String::from_str(&env, ""),
+                &zero_sig(&env),
                 &hash(&env, 1),
             );
         }
@@ -652,7 +912,7 @@ mod tests {
     #[should_panic(expected = "unknown category ordinal")]
     fn test_unknown_category_ordinal_rejected() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, _) = setup_registry(&env);
 
         let mut bad = Map::new(&env);
         bad.set(99u32, 10_000u32);
@@ -661,9 +921,11 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &bad,
             &100_000_000u128,
+            &1_000u32,
             &String::from_str(&env, "bafycid"),
             &hash(&env, 1),
             &String::from_str(&env, ""),
+            &zero_sig(&env),
             &hash(&env, 2),
         );
     }
@@ -672,16 +934,18 @@ mod tests {
     #[should_panic(expected = "report_hash must be non-zero")]
     fn test_zero_report_hash_rejected() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, _) = setup_registry(&env);
 
         reg.publish_snapshot(
             &asset,
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &100_000_000u128,
+            &1_000u32,
             &String::from_str(&env, "bafycid"),
             &hash(&env, 0),
             &String::from_str(&env, ""),
+            &zero_sig(&env),
             &hash(&env, 2),
         );
     }
@@ -690,16 +954,18 @@ mod tests {
     #[should_panic(expected = "report_cid must not be empty")]
     fn test_empty_report_cid_rejected() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, _) = setup_registry(&env);
 
         reg.publish_snapshot(
             &asset,
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &100_000_000u128,
+            &1_000u32,
             &String::from_str(&env, ""),
             &hash(&env, 1),
             &String::from_str(&env, ""),
+            &zero_sig(&env),
             &hash(&env, 2),
         );
     }
@@ -710,6 +976,8 @@ mod tests {
         env.mock_all_auths();
         env.ledger().with_mut(|l| l.timestamp = 1_700_000_000);
         let admin = Address::generate(&env);
+        let sk = attestor_keypair();
+        let pk = BytesN::from_array(&env, sk.verifying_key().as_bytes());
 
         let dir_id = env.register(attestor_directory::AttestorDirectory, ());
         let dir = attestor_directory::AttestorDirectoryClient::new(&env, &dir_id);
@@ -717,7 +985,7 @@ mod tests {
         dir.register_attestor(
             &String::from_str(&env, "circle-self"),
             &String::from_str(&env, "Circle Self"),
-            &Bytes::from_slice(&env, &[3u8; 32]),
+            &pk,
             &attestor_directory::LicenseClass::Issuer,
         );
 
@@ -725,16 +993,25 @@ mod tests {
         let reg = CompositionRegistryClient::new(&env, &reg_id);
         reg.init(&admin, &dir_id);
         let asset = Address::generate(&env);
-        reg.register_asset(&asset, &String::from_str(&env, "circle"), &FreshnessClass::AttestedMonthly);
+        reg.register_asset(
+            &asset,
+            &String::from_str(&env, "circle"),
+            &String::from_str(&env, "USD"),
+            &AssetClass::Stablecoin,
+            &FreshnessClass::AttestedMonthly,
+        );
 
+        let rhash = hash(&env, 1);
         let snap = reg.publish_snapshot(
             &asset,
             &(env.ledger().timestamp() - 60),
             &composition_all_cash(&env),
             &100_000_000u128,
+            &1_000u32,
             &String::from_str(&env, "bafycid"),
-            &hash(&env, 1),
+            &rhash,
             &String::from_str(&env, "circle-self"),
+            &sign_hash(&env, &sk, &rhash),
             &hash(&env, 2),
         );
         assert!(!snap.is_attested);
@@ -744,15 +1021,21 @@ mod tests {
     #[should_panic(expected = "asset already registered")]
     fn test_duplicate_asset_registration_rejected() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
-        reg.register_asset(&asset, &String::from_str(&env, "circle"), &FreshnessClass::Daily);
+        let (reg, _, asset, _) = setup_registry(&env);
+        reg.register_asset(
+            &asset,
+            &String::from_str(&env, "circle"),
+            &String::from_str(&env, "USD"),
+            &AssetClass::Stablecoin,
+            &FreshnessClass::Daily,
+        );
     }
 
     #[test]
     #[should_panic(expected = "asset is not active")]
     fn test_deactivated_asset_rejects_publish() {
         let env = Env::default();
-        let (reg, _, asset) = setup_registry(&env);
+        let (reg, _, asset, _) = setup_registry(&env);
         reg.set_asset_active(&asset, &false);
         assert!(!reg.get_asset_config(&asset).active);
 
@@ -761,36 +1044,49 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &composition_all_cash(&env),
             &100_000_000u128,
+            &1_000u32,
             &String::from_str(&env, "bafycid"),
             &hash(&env, 1),
             &String::from_str(&env, ""),
+            &zero_sig(&env),
             &hash(&env, 2),
         );
     }
 
     #[test]
-    fn test_daily_freshness_window_and_category_share() {
+    fn test_daily_freshness_window_measured_from_as_of() {
         let env = Env::default();
-        let (reg, _, _) = setup_registry(&env);
+        let (reg, _, _, sk) = setup_registry(&env);
         let daily_asset = Address::generate(&env);
-        reg.register_asset(&daily_asset, &String::from_str(&env, "paxos"), &FreshnessClass::Daily);
+        reg.register_asset(
+            &daily_asset,
+            &String::from_str(&env, "paxos"),
+            &String::from_str(&env, "USD"),
+            &AssetClass::Stablecoin,
+            &FreshnessClass::Daily,
+        );
         assert_eq!(reg.freshness_class(&daily_asset), FreshnessClass::None);
 
+        // Published now, but report `as_of` was 25 hours ago -> still Daily (<= 26h)
+        let rhash = hash(&env, 1);
         reg.publish_snapshot(
             &daily_asset,
-            &(env.ledger().timestamp() - 60),
+            &(env.ledger().timestamp() - 25 * 3600),
             &composition_mixed(&env),
             &100_000_000u128,
+            &1_500u32,
             &String::from_str(&env, "bafycid"),
-            &hash(&env, 1),
+            &rhash,
             &String::from_str(&env, "deloitte"),
+            &sign_hash(&env, &sk, &rhash),
             &hash(&env, 2),
         );
         assert_eq!(reg.freshness_class(&daily_asset), FreshnessClass::Daily);
         assert_eq!(reg.category_share_bps(&daily_asset, &2), 5_000);
         assert_eq!(reg.category_share_bps(&daily_asset, &9), 0);
 
-        env.ledger().with_mut(|l| l.timestamp += 27 * 3600);
+        // Advance 2 hours -> 27h since `as_of` -> Lapsed
+        env.ledger().with_mut(|l| l.timestamp += 2 * 3600);
         assert_eq!(reg.freshness_class(&daily_asset), FreshnessClass::Lapsed);
     }
 }

@@ -29,8 +29,13 @@
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    Address, Bytes, Env, String, Symbol, Vec,
+    Address, BytesN, Env, String, Symbol, Vec,
 };
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+
+const TTL_THRESHOLD: u32 = 17_280; // ~1 day at 5s ledgers
+const TTL_BUMP: u32 = 518_400;     // ~30 days at 5s ledgers
 
 // ── Storage keys ─────────────────────────────────────────────────────────────
 
@@ -59,7 +64,7 @@ pub struct AttestorRecord {
     pub attestor_id: String,
     pub display_name: String,
     /// Ed25519 public key (32 bytes) used to sign snapshots.
-    pub public_key: Bytes,
+    pub public_key: BytesN<32>,
     pub license_class: LicenseClass,
     pub registered_at: u64,
     pub active: bool,
@@ -69,6 +74,7 @@ pub struct AttestorRecord {
 
 const EVT_REGISTERED: Symbol = symbol_short!("REGD");
 const EVT_REVOKED: Symbol = symbol_short!("REVOKED");
+const EVT_ADMIN: Symbol = symbol_short!("ADMIN");
 
 // ── Contract ──────────────────────────────────────────────────────────────────
 
@@ -85,6 +91,18 @@ impl AttestorDirectory {
         env.storage()
             .persistent()
             .set(&DataKey::AllIds, &Vec::<String>::new(&env));
+        Self::bump_key(&env, &DataKey::Admin);
+        Self::bump_key(&env, &DataKey::AllIds);
+        Self::bump_instance(&env);
+    }
+
+    /// Transfer admin authority to a new address. Current admin only.
+    pub fn transfer_admin(env: Env, new_admin: Address) {
+        Self::require_admin(&env);
+        env.storage().persistent().set(&DataKey::Admin, &new_admin);
+        Self::bump_key(&env, &DataKey::Admin);
+        Self::bump_instance(&env);
+        env.events().publish((EVT_ADMIN,), new_admin);
     }
 
     /// Register a new attestor. Admin only.
@@ -92,7 +110,7 @@ impl AttestorDirectory {
         env: Env,
         attestor_id: String,
         display_name: String,
-        public_key: Bytes,
+        public_key: BytesN<32>,
         license_class: LicenseClass,
     ) -> AttestorRecord {
         Self::require_admin(&env);
@@ -102,9 +120,6 @@ impl AttestorDirectory {
         }
         if display_name.len() == 0 {
             panic!("display_name must not be empty");
-        }
-        if public_key.len() != 32 {
-            panic!("public_key must be 32 bytes (Ed25519)");
         }
         if env
             .storage()
@@ -123,9 +138,9 @@ impl AttestorDirectory {
             active: true,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Attestor(attestor_id.clone()), &record);
+        let key = DataKey::Attestor(attestor_id.clone());
+        env.storage().persistent().set(&key, &record);
+        Self::bump_key(&env, &key);
 
         let mut ids: Vec<String> = env
             .storage()
@@ -134,6 +149,8 @@ impl AttestorDirectory {
             .unwrap_or(Vec::new(&env));
         ids.push_back(attestor_id.clone());
         env.storage().persistent().set(&DataKey::AllIds, &ids);
+        Self::bump_key(&env, &DataKey::AllIds);
+        Self::bump_instance(&env);
 
         env.events()
             .publish((EVT_REGISTERED, attestor_id), record.license_class.clone());
@@ -143,15 +160,16 @@ impl AttestorDirectory {
     /// Revoke an attestor. Admin only. The record is kept; `active` becomes false.
     pub fn revoke_attestor(env: Env, attestor_id: String) {
         Self::require_admin(&env);
+        let key = DataKey::Attestor(attestor_id.clone());
         let mut record: AttestorRecord = env
             .storage()
             .persistent()
-            .get(&DataKey::Attestor(attestor_id.clone()))
+            .get(&key)
             .expect("attestor not found");
         record.active = false;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Attestor(attestor_id.clone()), &record);
+        env.storage().persistent().set(&key, &record);
+        Self::bump_key(&env, &key);
+        Self::bump_instance(&env);
         env.events().publish((EVT_REVOKED, attestor_id), ());
     }
 
@@ -208,6 +226,18 @@ impl AttestorDirectory {
             .expect("not initialised");
         admin.require_auth();
     }
+
+    fn bump_key(env: &Env, key: &DataKey) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, TTL_THRESHOLD, TTL_BUMP);
+    }
+
+    fn bump_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_BUMP);
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -215,7 +245,7 @@ impl AttestorDirectory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, Address, Bytes, Env, String};
+    use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, String};
 
     fn setup(env: &Env) -> (AttestorDirectoryClient<'_>, Address) {
         env.mock_all_auths();
@@ -226,8 +256,8 @@ mod tests {
         (c, admin)
     }
 
-    fn pubkey(env: &Env) -> Bytes {
-        Bytes::from_slice(env, &[1u8; 32])
+    fn pubkey(env: &Env) -> BytesN<32> {
+        BytesN::from_array(env, &[1u8; 32])
     }
 
     #[test]
@@ -284,16 +314,12 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "public_key must be 32 bytes")]
-    fn test_invalid_pubkey_length_rejected() {
+    fn test_transfer_admin() {
         let env = Env::default();
         let (c, _) = setup(&env);
-        c.register_attestor(
-            &String::from_str(&env, "bad-key"),
-            &String::from_str(&env, "Bad Key"),
-            &Bytes::from_slice(&env, &[1u8; 16]),
-            &LicenseClass::CPA,
-        );
+        let new_admin = Address::generate(&env);
+        c.transfer_admin(&new_admin);
+        assert_eq!(c.get_admin(), new_admin);
     }
 
     #[test]
