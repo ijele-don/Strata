@@ -28,9 +28,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from ..adapters.genius_disclosure import GeniusDisclosureAdapter
+from ..adapters.live_fetchers import LiveIssuerFetcher, LiveSource
 from ..adapters.pdf_attestation import PDFAttestationAdapter
 from ..adapters.stellar_issuers import (
     CircleReserveAdapter,
+    PyusdReserveAdapter,
     StellarAnchorAdapter,
     TokenizedFundAdapter,
     _normalise_amounts_to_bps,
@@ -63,7 +65,7 @@ class GeniusIngestRequest(BaseModel):
 
 
 class StellarIssuerIngestRequest(BaseModel):
-    adapter: Literal["circle", "tokenized_fund", "stellar_anchor"]
+    adapter: Literal["circle", "pyusd", "tokenized_fund", "stellar_anchor"]
     asset_sac: str
     issuer_id: str = ""
     currency: str = ""
@@ -71,6 +73,18 @@ class StellarIssuerIngestRequest(BaseModel):
     attestor_sig_hex: str = ""
     issuer_sig_hex: str = ""
     payload: dict[str, Any]
+
+
+class LiveIngestRequest(BaseModel):
+    source: LiveSource
+    asset_sac: str
+    url: str = ""
+    home_domain: str = ""
+    currency: str = ""
+    issuer_id: str = ""
+    attestor_id: str = ""
+    attestor_sig_hex: str = ""
+    issuer_sig_hex: str = ""
 
 
 class MarkPublishedRequest(BaseModel):
@@ -88,6 +102,7 @@ def create_app(
     classifier: Optional[ReserveLineClassifier] = None,
     genius_adapter: Optional[GeniusDisclosureAdapter] = None,
     pdf_adapter: Optional[PDFAttestationAdapter] = None,
+    live_fetcher: Optional[LiveIssuerFetcher] = None,
 ) -> FastAPI:
     app = FastAPI(
         title="Strata Ingestion Service",
@@ -111,6 +126,7 @@ def create_app(
     clf = classifier or ReserveLineClassifier.load()
     genius = genius_adapter or GeniusDisclosureAdapter()
     pdf = pdf_adapter or PDFAttestationAdapter()
+    live = live_fetcher or LiveIssuerFetcher()
     review_queue = ReviewQueueService(db)
 
     @app.get("/health")
@@ -189,9 +205,10 @@ def create_app(
 
     @app.post("/ingest/stellar-issuer")
     async def ingest_stellar_issuer(req: StellarIssuerIngestRequest) -> dict:
-        """Normalise a Circle, TokenizedFund (BENJI/Ondo), or RegionalAnchor payload."""
+        """Normalise a Circle, PYUSD, TokenizedFund (BENJI/Ondo), or RegionalAnchor payload."""
         adapters = {
             "circle": CircleReserveAdapter(),
+            "pyusd": PyusdReserveAdapter(),
             "tokenized_fund": TokenizedFundAdapter(),
             "stellar_anchor": StellarAnchorAdapter(),
         }
@@ -219,6 +236,44 @@ def create_app(
             "snapshot": snapshot.model_dump(),
             "canonical_hash": sha256,
             "source": req.adapter,
+            "asset_class": report.asset_class,
+            "needs_review": False,
+        }
+
+    @app.post("/ingest/live")
+    async def ingest_live(req: LiveIngestRequest) -> dict:
+        """Fetch live reserve data via HTTP or stellar.toml discovery and queue a snapshot."""
+        try:
+            report = await live.fetch(
+                req.source,
+                url=req.url,
+                home_domain=req.home_domain,
+                currency=req.currency,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Live fetch failed: {e}")
+
+        snapshot, sha256 = canonicalise(
+            asset_sac=req.asset_sac,
+            issuer_id=req.issuer_id or report.issuer_id,
+            as_of=report.as_of,
+            bps_map=report.bps_map,
+            total_reserve_usd_cents=report.total_reserve_usd_cents,
+            report_cid="",
+            attestor_id=req.attestor_id,
+            issuer_sig_hex=req.issuer_sig_hex,
+            currency=req.currency or report.currency,
+            max_single_custodian_bps=report.max_single_custodian_bps,
+            attestor_sig_hex=req.attestor_sig_hex,
+        )
+        saved = db.save_pending_snapshot(snapshot, sha256)
+        return {
+            "snapshot_id": saved.id,
+            "snapshot": snapshot.model_dump(),
+            "canonical_hash": sha256,
+            "source": req.source,
             "asset_class": report.asset_class,
             "needs_review": False,
         }
@@ -430,6 +485,23 @@ def create_app(
                 "max_custodian_bps": 3_400,  # Triggers concentration warning (>25%)
                 "attestor_id": "",
                 "cid": "bafybeibrla20261201strata",
+            },
+            {
+                "asset_sac": "CPYUSDPAXOSSTELLARSTABLECOIN0000000000000000000000000003",
+                "issuer_id": "paxos",
+                "display_name": "PayPal USD (PYUSD)",
+                "currency": "USD",
+                "asset_class": "Stablecoin",
+                "covenant_class": "AttestedMonthly",
+                "bps_map": {
+                    "ReposOvernight": 5_800,
+                    "TBillShort": 3_900,
+                    "InsuredBankCash": 300,
+                },
+                "total_cents": 920_000_000_00,
+                "max_custodian_bps": 1_500,
+                "attestor_id": "kpmg",
+                "cid": "bafybeipyusd20261201strata",
             },
         ]
 

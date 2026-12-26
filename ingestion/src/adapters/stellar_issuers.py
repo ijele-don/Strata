@@ -102,6 +102,47 @@ class CircleReserveAdapter:
         )
 
 
+# ── 1b. Paxos PYUSD Adapter ───────────────────────────────────────────────────
+
+class PyusdReservePayload(BaseModel):
+    issuer_id: str = "paxos"
+    currency: str = "USD"
+    as_of: date
+    us_treasury_repos_usd: float = Field(ge=0, default=0)
+    us_treasury_bills_usd: float = Field(ge=0, default=0)
+    insured_bank_cash_usd: float = Field(ge=0, default=0)
+    uninsured_bank_cash_usd: float = Field(ge=0, default=0)
+    custodian_cash_usd: dict[str, float] = Field(default_factory=dict)
+
+
+class PyusdReserveAdapter:
+    def parse(self, payload: dict[str, Any]) -> NormalisedReserveReport:
+        doc = PyusdReservePayload.model_validate(payload)
+        amounts = {
+            "ReposOvernight": doc.us_treasury_repos_usd,
+            "TBillShort": doc.us_treasury_bills_usd,
+            "InsuredBankCash": doc.insured_bank_cash_usd,
+            "UninsuredBankCash": doc.uninsured_bank_cash_usd,
+        }
+        total_usd = sum(amounts.values())
+        if total_usd <= 0:
+            raise ValueError("PYUSD reserve total must be positive")
+
+        bps_map = _normalise_amounts_to_bps(amounts)
+        max_cust_usd = max(doc.custodian_cash_usd.values(), default=0.0)
+        max_cust_bps = min(10_000, int(round((max_cust_usd / total_usd) * 10_000)))
+
+        return NormalisedReserveReport(
+            issuer_id=doc.issuer_id,
+            currency=doc.currency.upper(),
+            asset_class="Stablecoin",
+            as_of=doc.as_of,
+            total_reserve_usd_cents=int(round(total_usd * 100)),
+            bps_map=bps_map,
+            max_single_custodian_bps=max_cust_bps,
+        )
+
+
 # ── 2. Tokenized Fund Adapter (BENJI / Ondo) ──────────────────────────────────
 
 class TokenizedFundPayload(BaseModel):

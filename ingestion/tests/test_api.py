@@ -149,7 +149,7 @@ def test_stellar_issuer_ingest_and_demo_seed() -> None:
     # Seed demo assets (idempotent)
     r_seed = client.post("/demo/seed")
     assert r_seed.status_code == 200
-    assert r_seed.json()["total_assets"] == 4
+    assert r_seed.json()["total_assets"] == 5
     r_seed2 = client.post("/demo/seed")
     assert r_seed2.json()["seeded"] == []
 
