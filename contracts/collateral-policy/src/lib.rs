@@ -85,6 +85,7 @@ pub struct RiskAssessment {
     pub borrow_cap_multiplier_bps: u32,
     pub action: RiskAction,
     pub concentration_breach: bool,
+    pub bridge_breach: bool,
     pub freshness: FreshnessClass,
 }
 
@@ -99,10 +100,14 @@ pub struct AssetPolicy {
     pub max_tier3_bps: u32,
     /// Maximum share allowed at a single custodian/bank (bps). 10 000 = uncapped.
     pub max_single_custodian_bps: u32,
+    /// Maximum cross-chain bridge exposure allowed (bps). 10 000 = uncapped.
+    pub max_bridge_exposure_bps: u32,
     /// Gradual haircut applied when snapshot is Lapsed or fails policy (bps).
     pub lapsed_haircut_bps: u32,
     /// Haircut applied when single-custodian concentration breaches cap (bps).
     pub concentration_haircut_bps: u32,
+    /// Haircut applied when cross-chain bridge exposure breaches cap (bps).
+    pub bridge_haircut_bps: u32,
     /// Required freshness class. 0=Daily, 1=AttestedMonthly, 2=any.
     pub required_freshness: u32,
     /// True if only attested snapshots are accepted.
@@ -181,8 +186,10 @@ impl CollateralPolicy {
             || policy.min_tier0_plus1_bps > 10_000
             || policy.max_tier3_bps > 10_000
             || policy.max_single_custodian_bps > 10_000
+            || policy.max_bridge_exposure_bps > 10_000
             || policy.lapsed_haircut_bps > 10_000
             || policy.concentration_haircut_bps > 10_000
+            || policy.bridge_haircut_bps > 10_000
         {
             panic!("bps bounds must not exceed 10000");
         }
@@ -216,6 +223,7 @@ impl CollateralPolicy {
                 borrow_cap_multiplier_bps: 0,
                 action: RiskAction::FreezeNewBorrows,
                 concentration_breach: false,
+                bridge_breach: false,
                 freshness,
             };
         }
@@ -238,6 +246,7 @@ impl CollateralPolicy {
         let base_factor = (numerator / 10_000) as u32;
 
         let concentration_breach = snap.max_single_custodian_bps > policy.max_single_custodian_bps;
+        let bridge_breach = snap.bridge_exposure_bps > policy.max_bridge_exposure_bps;
 
         let t0 = registry.tier_share_bps(&asset, &Tier::Zero);
         let t3 = registry.tier_share_bps(&asset, &Tier::Three);
@@ -265,9 +274,16 @@ impl CollateralPolicy {
                 0,
                 RiskAction::EmergencyReview,
             )
-        } else if concentration_breach {
+        } else if concentration_breach || bridge_breach {
+            let mut haircut = 0u32;
+            if concentration_breach {
+                haircut = haircut.saturating_add(policy.concentration_haircut_bps);
+            }
+            if bridge_breach {
+                haircut = haircut.saturating_add(policy.bridge_haircut_bps);
+            }
             (
-                base_factor.saturating_sub(policy.concentration_haircut_bps),
+                base_factor.saturating_sub(haircut),
                 5_000,
                 RiskAction::ThrottleBorrows,
             )
@@ -280,6 +296,7 @@ impl CollateralPolicy {
             borrow_cap_multiplier_bps,
             action,
             concentration_breach,
+            bridge_breach,
             freshness,
         }
     }
@@ -330,8 +347,10 @@ impl CollateralPolicy {
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 10_000,
                 max_single_custodian_bps: 10_000,
+                max_bridge_exposure_bps: 10_000,
                 lapsed_haircut_bps: 500,
                 concentration_haircut_bps: 300,
+                bridge_haircut_bps: 200,
                 required_freshness: 2,
                 require_attestation: false,
             })
@@ -376,6 +395,13 @@ mod tests {
 
     fn zero_sig(env: &Env) -> BytesN<64> {
         BytesN::from_array(env, &[0u8; 64])
+    }
+
+    fn metrics(max_single_custodian_bps: u32, bridge_exposure_bps: u32) -> composition_registry::RiskMetrics {
+        composition_registry::RiskMetrics {
+            max_single_custodian_bps,
+            bridge_exposure_bps,
+        }
     }
 
     fn sign_hash(env: &Env, key: &SigningKey, report_hash: &BytesN<32>) -> BytesN<64> {
@@ -437,7 +463,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &1_000_000_000_00u128,
-            &1_500u32,
+            &metrics(1_500, 0),
             &String::from_str(env, "cid1"),
             &hash(env, 1),
             &String::from_str(env, ""),
@@ -502,7 +528,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &1_000_000_000u128,
-            &4_000u32, // 40% at a single custodian
+            &metrics(4_000, 0), // 40% at a single custodian
             &String::from_str(&env, "cid-conc"),
             &rhash,
             &String::from_str(&env, "deloitte"),
@@ -517,8 +543,10 @@ mod tests {
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 10_000,
                 max_single_custodian_bps: 2_500, // 25% cap
+                max_bridge_exposure_bps: 10_000,
                 lapsed_haircut_bps: 500,
                 concentration_haircut_bps: 300,
+                bridge_haircut_bps: 200,
                 required_freshness: 2,
                 require_attestation: true,
             },
@@ -546,7 +574,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "cid2"),
             &hash(&env, 3),
             &String::from_str(&env, ""),
@@ -562,8 +590,10 @@ mod tests {
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 2_000,
                 max_single_custodian_bps: 10_000,
+                max_bridge_exposure_bps: 10_000,
                 lapsed_haircut_bps: 500,
                 concentration_haircut_bps: 300,
+                bridge_haircut_bps: 200,
                 required_freshness: 2,
                 require_attestation: false,
             },
@@ -606,8 +636,10 @@ mod tests {
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 10_000,
                 max_single_custodian_bps: 10_000,
+                max_bridge_exposure_bps: 10_000,
                 lapsed_haircut_bps: 500,
                 concentration_haircut_bps: 300,
+                bridge_haircut_bps: 200,
                 required_freshness: 2,
                 require_attestation: true,
             },
@@ -622,7 +654,7 @@ mod tests {
             &(env.ledger().timestamp() - 30),
             &comp,
             &1_000_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "cid-att"),
             &rhash,
             &String::from_str(&env, "deloitte"),
@@ -640,13 +672,59 @@ mod tests {
                 min_tier0_plus1_bps: 0,
                 max_tier3_bps: 10_000,
                 max_single_custodian_bps: 10_000,
+                max_bridge_exposure_bps: 10_000,
                 lapsed_haircut_bps: 500,
                 concentration_haircut_bps: 300,
+                bridge_haircut_bps: 200,
                 required_freshness: 0,
                 require_attestation: true,
             },
         );
         assert!(!w.policy.is_acceptable(&w.asset));
+    }
+
+    #[test]
+    fn test_bridge_exposure_breach_throttles_borrows() {
+        let env = Env::default();
+        let w = setup(&env);
+
+        let mut comp = Map::new(&env);
+        comp.set(0u32, 10_000u32);
+        let rhash = hash(&env, 12);
+        w.reg.publish_snapshot(
+            &w.asset,
+            &(env.ledger().timestamp() - 60),
+            &comp,
+            &500_000_000u128,
+            &metrics(1_000, 10_000), // 100% LayerZero/Axelar bridged
+            &String::from_str(&env, "cid-bridge"),
+            &rhash,
+            &String::from_str(&env, "deloitte"),
+            &sign_hash(&env, &w.sk, &rhash),
+            &hash(&env, 13),
+        );
+
+        w.policy.set_asset_policy(
+            &w.asset,
+            &AssetPolicy {
+                min_tier0_bps: 0,
+                min_tier0_plus1_bps: 0,
+                max_tier3_bps: 10_000,
+                max_single_custodian_bps: 10_000,
+                max_bridge_exposure_bps: 5_000, // 50% bridge cap
+                lapsed_haircut_bps: 500,
+                concentration_haircut_bps: 300,
+                bridge_haircut_bps: 200,
+                required_freshness: 2,
+                require_attestation: true,
+            },
+        );
+
+        let assessment = w.policy.assess_asset(&w.asset);
+        assert!(assessment.bridge_breach);
+        assert_eq!(assessment.action, RiskAction::ThrottleBorrows);
+        assert_eq!(assessment.borrow_cap_multiplier_bps, 5_000);
+        assert_eq!(assessment.collateral_factor_bps, 9_800);
     }
 
     #[test]
@@ -661,8 +739,10 @@ mod tests {
                 min_tier0_plus1_bps: 10_001,
                 max_tier3_bps: 10_000,
                 max_single_custodian_bps: 10_000,
+                max_bridge_exposure_bps: 10_000,
                 lapsed_haircut_bps: 500,
                 concentration_haircut_bps: 300,
+                bridge_haircut_bps: 200,
                 required_freshness: 2,
                 require_attestation: false,
             },

@@ -48,10 +48,10 @@ use soroban_sdk::{
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-const TAXONOMY_VERSION: u32 = 2;
+const TAXONOMY_VERSION: u32 = 3;
 const TOTAL_BPS: u32 = 10_000;
-const MAX_CATEGORIES: u32 = 16;
-const MAX_CATEGORY_ORDINAL: u32 = 13;
+const MAX_CATEGORIES: u32 = 20;
+const MAX_CATEGORY_ORDINAL: u32 = 16;
 const DAILY_FRESHNESS_SECS: u64 = 26 * 3600;        // 26h grace
 const MONTHLY_FRESHNESS_SECS: u64 = 32 * 24 * 3600; // 32-day grace
 const MAX_HISTORY: u32 = 24;                          // snapshots retained per asset
@@ -96,6 +96,10 @@ pub enum Category {
     SovereignBillShort, // 11 (Tier 1)
     CentralBankDeposit, // 12 (Tier 0)
     UninsuredBankCash,  // 13 (Tier 2)
+    // Taxonomy v3 additions (2026 Stellar dollars & RWAs)
+    PerpHedgedCollateral, // 14 (Tier 2) — e.g. USDe delta-neutral hedged
+    ExchangeCustody,      // 15 (Tier 3) — CEX / off-exchange margin custody
+    EquityETF,            // 16 (Tier 2) — tokenized equity/index ETF (e.g. JQQQ)
 }
 
 /// Asset classification for Stellar ecosystem coverage.
@@ -105,6 +109,8 @@ pub enum AssetClass {
     Stablecoin,
     TokenizedFund,
     RegionalAnchor,
+    SyntheticDollar,
+    BridgedDollar,
 }
 
 /// Settlement tier — the consumer-facing aggregation.
@@ -125,6 +131,14 @@ pub enum FreshnessClass {
     AttestedMonthly,
     Lapsed,
     None,
+}
+
+/// Risk & concentration metrics attached to a composition snapshot.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RiskMetrics {
+    pub max_single_custodian_bps: u32,
+    pub bridge_exposure_bps: u32,
 }
 
 /// Configuration for a covered asset.
@@ -156,6 +170,8 @@ pub struct CompositionSnapshot {
     pub total_reserve_usd_cents: u128,
     /// Largest single-custodian/bank concentration in bps (0..=10 000).
     pub max_single_custodian_bps: u32,
+    /// Cross-chain bridge lockbox exposure in bps (0..=10 000, e.g. LayerZero/Axelar).
+    pub bridge_exposure_bps: u32,
     /// IPFS CID of the source report (content-addressed).
     pub report_cid: String,
     /// SHA-256 of the canonical snapshot JSON — independent tamper check.
@@ -287,7 +303,7 @@ impl CompositionRegistry {
         as_of: u64,
         composition: Map<u32, u32>,
         total_reserve_usd_cents: u128,
-        max_single_custodian_bps: u32,
+        risk_metrics: RiskMetrics,
         report_cid: String,
         report_hash: BytesN<32>,
         attestor_id: String,
@@ -322,12 +338,17 @@ impl CompositionRegistry {
             }
         }
 
-        // 3 — composition bps invariant, canonical keys, & concentration bound
+        // 3 — composition bps invariant, canonical keys, & concentration/bridge bounds
+        let max_single_custodian_bps = risk_metrics.max_single_custodian_bps;
+        let bridge_exposure_bps = risk_metrics.bridge_exposure_bps;
         if composition.len() == 0 || composition.len() > MAX_CATEGORIES {
-            panic!("composition must have 1–16 category entries");
+            panic!("composition must have 1–20 category entries");
         }
         if max_single_custodian_bps > TOTAL_BPS {
             panic!("max_single_custodian_bps must not exceed 10000");
+        }
+        if bridge_exposure_bps > TOTAL_BPS {
+            panic!("bridge_exposure_bps must not exceed 10000");
         }
         let mut total_bps: u32 = 0;
         for (key, bps) in composition.iter() {
@@ -386,6 +407,7 @@ impl CompositionRegistry {
             composition,
             total_reserve_usd_cents,
             max_single_custodian_bps,
+            bridge_exposure_bps,
             report_cid: report_cid.clone(),
             report_hash,
             attestor_id,
@@ -470,6 +492,16 @@ impl CompositionRegistry {
         snap.max_single_custodian_bps
     }
 
+    /// Returns the cross-chain bridge exposure (bps) in the latest snapshot.
+    pub fn bridge_exposure_bps(env: Env, asset: Address) -> u32 {
+        let snap: CompositionSnapshot = env
+            .storage()
+            .persistent()
+            .get(&DataKey::LatestSnapshot(asset))
+            .expect("no snapshot for this asset");
+        snap.bridge_exposure_bps
+    }
+
     /// Returns the freshness class of the latest snapshot for an asset.
     /// Consumers MUST call this before trusting the composition data.
     ///
@@ -523,16 +555,18 @@ impl CompositionRegistry {
 
     /// Aggregate bps for all categories in a given tier.
     fn compute_tier_bps(composition: &Map<u32, u32>, tier: Tier) -> u32 {
-        // Tier membership by Category ordinal (taxonomy v2):
+        // Tier membership by Category ordinal (taxonomy v3):
         // Tier0: 0 (InsuredBankCash), 1 (ReposOvernight), 12 (CentralBankDeposit)
         // Tier1: 2 (TBillShort), 3 (NoteShort), 11 (SovereignBillShort)
-        // Tier2: 4 (MMFGovt), 5 (MMFPrime), 6 (TokenizedFundShare), 13 (UninsuredBankCash)
-        // Tier3: 7 (TimeDeposits), 8 (CommercialPaper), 9 (Corporate), 10 (Other)
+        // Tier2: 4 (MMFGovt), 5 (MMFPrime), 6 (TokenizedFundShare), 13 (UninsuredBankCash),
+        //        14 (PerpHedgedCollateral), 16 (EquityETF)
+        // Tier3: 7 (TimeDeposits), 8 (CommercialPaper), 9 (Corporate), 10 (Other),
+        //        15 (ExchangeCustody)
         let keys: &[u32] = match tier {
             Tier::Zero => &[0, 1, 12],
             Tier::One => &[2, 3, 11],
-            Tier::Two => &[4, 5, 6, 13],
-            Tier::Three => &[7, 8, 9, 10],
+            Tier::Two => &[4, 5, 6, 13, 14, 16],
+            Tier::Three => &[7, 8, 9, 10, 15],
         };
         let mut total: u32 = 0;
         for &key in keys {
@@ -580,6 +614,13 @@ mod tests {
 
     fn zero_sig(env: &Env) -> BytesN<64> {
         BytesN::from_array(env, &[0u8; 64])
+    }
+
+    fn metrics(max_single_custodian_bps: u32, bridge_exposure_bps: u32) -> RiskMetrics {
+        RiskMetrics {
+            max_single_custodian_bps,
+            bridge_exposure_bps,
+        }
     }
 
     fn attestor_keypair() -> SigningKey {
@@ -650,7 +691,7 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &composition_mixed(&env),
             &1_000_000_000_00u128, // $1B
-            &1_500u32,
+            &metrics(1_500, 0),
             &String::from_str(&env, "bafybeicid123"),
             &rhash,
             &String::from_str(&env, "deloitte"),
@@ -659,9 +700,10 @@ mod tests {
         );
 
         assert!(snap.is_attested);
-        assert_eq!(snap.taxonomy_version, 2);
-        assert_eq!(reg.taxonomy_version(), 2);
+        assert_eq!(snap.taxonomy_version, 3);
+        assert_eq!(reg.taxonomy_version(), 3);
         assert_eq!(reg.max_custodian_bps(&asset), 1_500);
+        assert_eq!(reg.bridge_exposure_bps(&asset), 0);
         assert_eq!(reg.tier_share_bps(&asset, &Tier::Zero), 2_500);
         assert_eq!(reg.tier_share_bps(&asset, &Tier::One), 5_000);
         assert_eq!(reg.tier_share_bps(&asset, &Tier::Two), 2_500);
@@ -688,7 +730,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &composition_all_cash(&env),
             &500_000_000_00u128,
-            &2_000u32,
+            &metrics(2_000, 0),
             &String::from_str(&env, "bafybeicid_perm"),
             &rhash,
             &String::from_str(&env, "deloitte"),
@@ -712,7 +754,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &composition_all_cash(&env),
             &500_000_000_00u128,
-            &2_000u32,
+            &metrics(2_000, 0),
             &String::from_str(&env, "bafybeicid_bad"),
             &rhash,
             &String::from_str(&env, "deloitte"),
@@ -733,7 +775,7 @@ mod tests {
             &t1,
             &composition_all_cash(&env),
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "cid1"),
             &r1,
             &String::from_str(&env, "deloitte"),
@@ -747,7 +789,7 @@ mod tests {
             &t1, // same timestamp -> replay rejected
             &composition_all_cash(&env),
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "cid2"),
             &r2,
             &String::from_str(&env, "deloitte"),
@@ -781,7 +823,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &comp,
             &50_000_000_00u128,
-            &3_500u32,
+            &metrics(3_500, 0),
             &String::from_str(&env, "bafybeibrl"),
             &hash(&env, 5),
             &String::from_str(&env, ""),
@@ -805,7 +847,7 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &500_000_000_00u128,
-            &2_000u32,
+            &metrics(2_000, 0),
             &String::from_str(&env, "bafybeicid999"),
             &hash(&env, 3),
             &String::from_str(&env, ""), // issuer-only
@@ -828,7 +870,7 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &bad,
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "bafycid"),
             &hash(&env, 5),
             &String::from_str(&env, ""),
@@ -876,7 +918,7 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "cid"),
             &rhash,
             &String::from_str(&env, "firm-x"),
@@ -896,7 +938,7 @@ mod tests {
                 &(env.ledger().timestamp() - 1000 + i as u64),
                 &composition_all_cash(&env),
                 &100_000_000u128,
-                &1_000u32,
+                &metrics(1_000, 0),
                 &String::from_str(&env, "cid"),
                 &hash(&env, ((i % 254) + 1) as u8),
                 &String::from_str(&env, ""),
@@ -921,7 +963,7 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &bad,
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "bafycid"),
             &hash(&env, 1),
             &String::from_str(&env, ""),
@@ -941,7 +983,7 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "bafycid"),
             &hash(&env, 0),
             &String::from_str(&env, ""),
@@ -961,7 +1003,7 @@ mod tests {
             &(env.ledger().timestamp() - 100),
             &composition_all_cash(&env),
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, ""),
             &hash(&env, 1),
             &String::from_str(&env, ""),
@@ -1007,7 +1049,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &composition_all_cash(&env),
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "bafycid"),
             &rhash,
             &String::from_str(&env, "circle-self"),
@@ -1044,7 +1086,7 @@ mod tests {
             &(env.ledger().timestamp() - 60),
             &composition_all_cash(&env),
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "bafycid"),
             &hash(&env, 1),
             &String::from_str(&env, ""),
@@ -1074,7 +1116,7 @@ mod tests {
             &(env.ledger().timestamp() - 25 * 3600),
             &composition_mixed(&env),
             &100_000_000u128,
-            &1_500u32,
+            &metrics(1_500, 0),
             &String::from_str(&env, "bafycid"),
             &rhash,
             &String::from_str(&env, "deloitte"),
@@ -1088,5 +1130,41 @@ mod tests {
         // Advance 2 hours -> 27h since `as_of` -> Lapsed
         env.ledger().with_mut(|l| l.timestamp += 2 * 3600);
         assert_eq!(reg.freshness_class(&daily_asset), FreshnessClass::Lapsed);
+    }
+
+    #[test]
+    fn test_taxonomy_v3_synthetic_and_bridged_dollars() {
+        let env = Env::default();
+        let (reg, _, _, _) = setup_registry(&env);
+
+        let usde = Address::generate(&env);
+        let cfg_usde = reg.register_asset(
+            &usde,
+            &String::from_str(&env, "ethena"),
+            &String::from_str(&env, "USD"),
+            &AssetClass::SyntheticDollar,
+            &FreshnessClass::Daily,
+        );
+        assert_eq!(cfg_usde.asset_class, AssetClass::SyntheticDollar);
+
+        let mut comp = Map::new(&env);
+        comp.set(14u32, 7_500u32); // PerpHedgedCollateral -> Tier 2
+        comp.set(15u32, 1_500u32); // ExchangeCustody -> Tier 3
+        comp.set(16u32, 1_000u32); // EquityETF -> Tier 2
+        reg.publish_snapshot(
+            &usde,
+            &(env.ledger().timestamp() - 60),
+            &comp,
+            &3_000_000_000_00u128,
+            &metrics(2_000, 10_000), // 100% bridged
+            &String::from_str(&env, "bafybeiusde"),
+            &hash(&env, 21),
+            &String::from_str(&env, ""),
+            &zero_sig(&env),
+            &hash(&env, 22),
+        );
+        assert_eq!(reg.tier_share_bps(&usde, &Tier::Two), 8_500);
+        assert_eq!(reg.tier_share_bps(&usde, &Tier::Three), 1_500);
+        assert_eq!(reg.bridge_exposure_bps(&usde), 10_000);
     }
 }

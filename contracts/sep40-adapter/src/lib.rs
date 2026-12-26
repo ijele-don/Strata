@@ -44,9 +44,17 @@ pub struct PriceData {
 pub enum DataKey {
     RegistryAddress,
     PolicyAddress,
+    SpotOracle,
     BaseAsset,
     Decimals,
     Resolution,
+}
+
+/// Standard SEP-40 client interface for external spot oracles (Reflector, Pyth, Chainlink).
+#[soroban_sdk::contractclient(name = "SpotOracleClient")]
+pub trait SpotOracleInterface {
+    fn lastprice(env: Env, asset: Asset) -> Option<PriceData>;
+    fn decimals(env: Env) -> u32;
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -60,6 +68,7 @@ impl SEP40Adapter {
         env: Env,
         registry: Address,
         policy: Address,
+        spot_oracle: Option<Address>,
         base: Asset,
         decimals: u32,
         resolution: u32,
@@ -80,6 +89,9 @@ impl SEP40Adapter {
         env.storage()
             .persistent()
             .set(&DataKey::PolicyAddress, &policy);
+        if let Some(spot) = spot_oracle {
+            env.storage().persistent().set(&DataKey::SpotOracle, &spot);
+        }
         env.storage().persistent().set(&DataKey::BaseAsset, &base);
         env.storage().persistent().set(&DataKey::Decimals, &decimals);
         env.storage()
@@ -110,6 +122,13 @@ impl SEP40Adapter {
             .expect("not initialised")
     }
 
+    pub fn policy_address(env: Env) -> Address {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PolicyAddress)
+            .expect("not initialised")
+    }
+
     pub fn assets(env: Env) -> Vec<Asset> {
         let reg = Self::registry(&env);
         let raw = reg.all_assets();
@@ -120,10 +139,14 @@ impl SEP40Adapter {
         out
     }
 
-    /// Latest risk-adjusted par value for `asset` in SEP-40 `PriceData` format.
+    /// Latest risk-adjusted price for `asset` in SEP-40 `PriceData` format.
+    ///
+    /// - When `SpotOracle` is configured (Reflector / Pyth / Chainlink), multiplies
+    ///   the live spot price by Strata's `collateral_factor_bps / 10_000`.
+    /// - Otherwise, returns Strata's risk-adjusted par value (`collateral_factor_bps`).
     pub fn lastprice(env: Env, asset: Asset) -> Option<PriceData> {
-        let addr = match asset {
-            Asset::Stellar(a) => a,
+        let addr = match &asset {
+            Asset::Stellar(a) => a.clone(),
             Asset::Other(_) => return None,
         };
         let reg = Self::registry(&env);
@@ -136,6 +159,26 @@ impl SEP40Adapter {
         let policy = Self::policy(&env);
         let assessment = policy.assess_asset(&addr);
         let decimals = Self::decimals(env.clone());
+
+        if let Some(spot_addr) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::SpotOracle)
+        {
+            let spot_client = SpotOracleClient::new(&env, &spot_addr);
+            let spot = spot_client.lastprice(&asset)?;
+            let spot_dec = spot_client.decimals();
+            let spot_scaled = if decimals >= spot_dec {
+                spot.price * 10i128.pow(decimals - spot_dec)
+            } else {
+                spot.price / 10i128.pow(spot_dec - decimals)
+            };
+            let composite = (spot_scaled * (assessment.collateral_factor_bps as i128)) / 10_000;
+            return Some(PriceData {
+                price: composite,
+                timestamp: core::cmp::min(spot.timestamp, snap.as_of),
+            });
+        }
 
         Some(PriceData {
             price: Self::scale_bps(assessment.collateral_factor_bps, decimals),
@@ -239,7 +282,12 @@ impl SEP40Adapter {
     }
 
     fn compute_snapshot_factor(composition: &Map<u32, u32>, weights: &Map<u32, u32>) -> u32 {
-        let tier_keys: [&[u32]; 4] = [&[0, 1, 12], &[2, 3, 11], &[4, 5, 6, 13], &[7, 8, 9, 10]];
+        let tier_keys: [&[u32]; 4] = [
+            &[0, 1, 12],
+            &[2, 3, 11],
+            &[4, 5, 6, 13, 14, 16],
+            &[7, 8, 9, 10, 15],
+        ];
         let mut numerator: u64 = 0;
         for (tier_idx, keys) in tier_keys.iter().enumerate() {
             let mut share: u64 = 0;
@@ -264,6 +312,11 @@ impl SEP40Adapter {
             env.storage()
                 .persistent()
                 .extend_ttl(key, TTL_THRESHOLD, TTL_BUMP);
+        }
+        if env.storage().persistent().has(&DataKey::SpotOracle) {
+            env.storage()
+                .persistent()
+                .extend_ttl(&DataKey::SpotOracle, TTL_THRESHOLD, TTL_BUMP);
         }
         env.storage()
             .instance()
@@ -290,6 +343,13 @@ mod tests {
     fn sign_hash(env: &Env, key: &SigningKey, report_hash: &BytesN<32>) -> BytesN<64> {
         let sig = key.sign(&report_hash.to_array());
         BytesN::from_array(env, &sig.to_bytes())
+    }
+
+    fn metrics(max_single_custodian_bps: u32, bridge_exposure_bps: u32) -> composition_registry::RiskMetrics {
+        composition_registry::RiskMetrics {
+            max_single_custodian_bps,
+            bridge_exposure_bps,
+        }
     }
 
     struct World {
@@ -329,6 +389,7 @@ mod tests {
         oracle.init(
             &reg_id,
             &pol_id,
+            &None,
             &Asset::Other(symbol_short!("USD")),
             &7u32,
             &86_400u32,
@@ -377,7 +438,7 @@ mod tests {
             &as_of,
             &comp,
             &1_000_000_000_00u128,
-            &1_500u32,
+            &metrics(1_500, 0),
             &String::from_str(&env, "cid1"),
             &rhash,
             &String::from_str(&env, "deloitte"),
@@ -411,7 +472,7 @@ mod tests {
             &t1,
             &c1,
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "cid1"),
             &r1,
             &String::from_str(&env, "deloitte"),
@@ -427,7 +488,7 @@ mod tests {
             &t2,
             &c2,
             &100_000_000u128,
-            &1_000u32,
+            &metrics(1_000, 0),
             &String::from_str(&env, "cid2"),
             &r2,
             &String::from_str(&env, "deloitte"),
@@ -443,5 +504,63 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list.get(0).unwrap().price, 9_800_000); // newest first
         assert_eq!(list.get(1).unwrap().price, 10_000_000);
+    }
+
+    #[contract]
+    pub struct MockSpotOracle;
+
+    #[contractimpl]
+    impl MockSpotOracle {
+        pub fn decimals(_env: Env) -> u32 {
+            7
+        }
+
+        pub fn lastprice(env: Env, _asset: Asset) -> Option<PriceData> {
+            // $0.9950000 spot price (e.g. slight depeg on Reflector/Pyth)
+            Some(PriceData {
+                price: 9_950_000,
+                timestamp: env.ledger().timestamp(),
+            })
+        }
+    }
+
+    #[test]
+    fn test_composite_spot_oracle_multiplies_price_by_strata_haircut() {
+        let env = Env::default();
+        let w = setup(&env);
+        let spot_id = env.register(MockSpotOracle, ());
+
+        let comp_oracle_id = env.register(SEP40Adapter, ());
+        let comp_oracle = SEP40AdapterClient::new(&env, &comp_oracle_id);
+        comp_oracle.init(
+            &w.reg.address,
+            &w.oracle.policy_address(),
+            &Some(spot_id),
+            &Asset::Other(symbol_short!("USD")),
+            &7u32,
+            &86_400u32,
+        );
+
+        let mut comp = Map::new(&env);
+        comp.set(2u32, 10_000u32); // 100% T1 -> 9800 bps (0.98)
+        let as_of = env.ledger().timestamp() - 30;
+        let rhash = hash(&env, 55);
+        w.reg.publish_snapshot(
+            &w.asset,
+            &as_of,
+            &comp,
+            &500_000_000u128,
+            &metrics(1_000, 0),
+            &String::from_str(&env, "cid-comp"),
+            &rhash,
+            &String::from_str(&env, "deloitte"),
+            &sign_hash(&env, &w.sk, &rhash),
+            &hash(&env, 56),
+        );
+
+        let p = comp_oracle.lastprice(&Asset::Stellar(w.asset.clone())).unwrap();
+        // 9_950_000 * 9_800 / 10_000 = 9_751_000 ($0.9751000)
+        assert_eq!(p.price, 9_751_000);
+        assert_eq!(p.timestamp, as_of);
     }
 }
