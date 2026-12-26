@@ -31,14 +31,16 @@ infrastructure.
 
 ---
 
-## Tier taxonomy
+## Tier taxonomy (v2)
 
 ```
-Tier 0 — T+0:  InsuredBankCash, ReposOvernight
-Tier 1 — T+1:  TBillShort, NoteShort
-Tier 2 — T+2:  MMFGovt, MMFPrime, TokenizedFundShare
+Tier 0 — T+0:  InsuredBankCash, ReposOvernight, CentralBankDeposit
+Tier 1 — T+1:  TBillShort, NoteShort, SovereignBillShort
+Tier 2 — T+2:  MMFGovt, MMFPrime, TokenizedFundShare, UninsuredBankCash
 Tier 3 — Var:  TimeDeposits, CommercialPaper, Corporate, Other
 ```
+
+Supports multi-currency Stellar assets (`Stablecoin`, `TokenizedFund`, `RegionalAnchor`) and tracks `max_single_custodian_bps` to detect bank concentration risk.
 
 ---
 
@@ -84,24 +86,28 @@ freshness_class(asset) → Daily|AttestedMonthly   ← staleness guard
 let registry = CompositionRegistryClient::new(&env, &REGISTRY_ID);
 let policy   = CollateralPolicyClient::new(&env, &POLICY_ID);
 
-// Gate on freshness, then read collateral factor:
-let factor = policy.collateral_factor(&usdc_sac); // 0 if lapsed; 9850 if 25% T0+50% T1+25% T2
+// Gate on risk assessment (gradual haircuts, borrow-cap multiplier, concentration check):
+let risk = policy.assess_asset(&usdc_sac); // RiskAction::Normal | ThrottleBorrows | FreezeNewBorrows
+let factor = risk.collateral_factor_bps;
 ```
 
 ---
 
 ## Honest scope limits
 
+- **On-chain Ed25519 attestation & TTL management.** Attested snapshots verify
+  the attestor's Ed25519 signature over `report_hash` directly via
+  `env.crypto().ed25519_verify` and enforce monotonic `as_of` replay protection
+  and Soroban storage TTL extensions.
 - **Not proof of possession.** Snapshots record an accountant's opinion at a
   point in time, not custody proof. The `is_attested` flag and dual-anchor
   design make this boundary explicit; user-facing copy states it clearly.
-- **Point-in-time freshness.** Between the report date and publication, the
-  reserve may have moved. `as_of` and `freshness_class` are always explicit.
-- **ML parser accuracy.** The bootstrap classifier ships with 40 synthetic
-  labelled examples. Operators must supply real labelled data for production
-  accuracy. Low-confidence rows route to the human review queue.
-- **US-centric taxonomy.** T-bill/MMF/repo categories fit USD-backed issuers.
-  Non-USD taxonomy extension is documented as a roadmap item.
+- **Point-in-time freshness.** Freshness is measured from `as_of` (report date),
+  not `published_at`. Lapsed snapshots trigger `FreezeNewBorrows` with a bounded
+  haircut rather than an abrupt LTV cliff to 0.
+- **Real Stellar issuer adapters.** Includes `CircleReserveAdapter` (USDC/EURC),
+  `TokenizedFundAdapter` (BENJI/Ondo), and `StellarAnchorAdapter` (EUR, BRL,
+  NGN, ARS regional anchors), plus a `/demo/seed` endpoint.
 
 ---
 

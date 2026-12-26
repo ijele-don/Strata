@@ -60,22 +60,24 @@ GENIUS monthly disclosures  OCC Form PS-01 (daily)  Attestation PDFs
               (tier bars, history timeline, anchor links)
 ```
 
-## Reserve tier taxonomy
+## Reserve tier taxonomy (v2)
 
 ```
-Tier 0 (T+0):  InsuredBankCash, ReposOvernight
-Tier 1 (T+1):  TBillShort, NoteShort
-Tier 2 (T+2):  MMFGovt, MMFPrime, TokenizedFundShare
+Tier 0 (T+0):  InsuredBankCash, ReposOvernight, CentralBankDeposit
+Tier 1 (T+1):  TBillShort, NoteShort, SovereignBillShort
+Tier 2 (T+2):  MMFGovt, MMFPrime, TokenizedFundShare, UninsuredBankCash
 Tier 3 (Var):  TimeDeposits, CommercialPaper, Corporate, Other
 ```
 
 ## What a snapshot proves — and what it doesn't
 
 A published snapshot proves:
-- An issuer (and optionally a registered CPA) signed this exact composition
-  as of this date.
-- The composition sums to 10 000 bps — the invariant is enforced before
-  any snapshot reaches the chain.
+- If `is_attested` is true, an active registered attestor in `AttestorDirectory`
+  signed `report_hash` with their Ed25519 key (verified on-chain via
+  `env.crypto().ed25519_verify`), and `as_of` is strictly newer than the previous
+  snapshot (replay protection).
+- The composition sums to 10 000 bps — the invariant is enforced on-chain before
+  any snapshot is stored.
 - The source document is content-addressed (CID) with an independent tamper
   check (SHA-256), both committed on-chain.
 
@@ -83,26 +85,30 @@ It does **not** prove that the underlying assets exist or are unencumbered.
 That is an attestor's job. The `is_attested` flag and the dual-anchor design
 make this boundary explicit. User-facing copy must state this clearly.
 
-## Collateral factor computation
+## Collateral factor & DeFi-safe risk signals
 
 ```
-factor_bps = Σ (tier_weight_bps[t] × tier_share_bps(asset, t)) / 10000
+base_factor_bps = Σ (tier_weight_bps[t] × tier_share_bps(asset, t)) / 10000
 ```
 
 Default weights: Tier0=10000, Tier1=9800, Tier2=9600, Tier3=8500.
 
-The factor recalculates the moment a new snapshot is published — no
-governance vote, no committee decision, no manual update. This is what
-"lender-consumable" means in practice.
+Instead of dropping `collateral_factor` to 0 on a late report (which can trigger
+cascading liquidations in lending markets), `CollateralPolicy.assess_asset(asset)`
+returns a `RiskAssessment` with a bounded haircut, a `borrow_cap_multiplier_bps`
+(`10_000` normal, `5_000` throttled on custodian concentration breach, `0` to
+freeze new borrows when lapsed), and an explicit `RiskAction`
+(`Normal | ThrottleBorrows | FreezeNewBorrows | EmergencyReview`).
 
 ## Freshness gates
 
-| Class | Grace window | Source cadence |
+| Class | Grace window (from `as_of`) | Source cadence |
 |---|---|---|
-| `Daily` | 26 hours | OCC Form PS-01 issuers |
+| `Daily` | 26 hours | OCC Form PS-01 / daily RWA & anchor issuers |
 | `AttestedMonthly` | 32 days | GENIUS Act monthly + attestation |
-| `Lapsed` | Exceeded window | Query returns unknown / zero |
-| `None` | No snapshot ever | Query returns unknown / zero |
+| `Lapsed` | Exceeded window | `FreezeNewBorrows` + bounded haircut |
+| `None` | No snapshot ever | Returns 0 + `FreezeNewBorrows` |
 
-Consumer contracts call `freshness_class(asset)` before consuming
-composition data. Lapsed assets return 0 from `collateral_factor`.
+Age is measured from `as_of` (report date) rather than `published_at` so
+re-publishing an old report cannot spoof freshness. All Soroban contracts
+extend persistent and instance storage TTLs on every state mutation.
