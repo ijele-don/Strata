@@ -61,13 +61,13 @@ GENIUS monthly disclosures  OCC Form PS-01 (daily)  Attestation PDFs
               (tier bars, history timeline, anchor links)
 ```
 
-## Reserve tier taxonomy (v2)
+## Reserve tier taxonomy (v3)
 
 ```
 Tier 0 (T+0):  InsuredBankCash, ReposOvernight, CentralBankDeposit
 Tier 1 (T+1):  TBillShort, NoteShort, SovereignBillShort
-Tier 2 (T+2):  MMFGovt, MMFPrime, TokenizedFundShare, UninsuredBankCash
-Tier 3 (Var):  TimeDeposits, CommercialPaper, Corporate, Other
+Tier 2 (T+2):  MMFGovt, MMFPrime, TokenizedFundShare, UninsuredBankCash, PerpHedgedCollateral, EquityETF
+Tier 3 (Var):  TimeDeposits, CommercialPaper, Corporate, Other, ExchangeCustody
 ```
 
 ## What a snapshot proves — and what it doesn't

@@ -15,7 +15,7 @@ export interface AssetSummary {
   issuerId: string;
   displayName: string;
   currency: string;
-  assetClass: 'Stablecoin' | 'TokenizedFund' | 'RegionalAnchor';
+  assetClass: 'Stablecoin' | 'TokenizedFund' | 'RegionalAnchor' | 'SyntheticDollar' | 'BridgedDollar';
   freshnessClass: 'Daily' | 'AttestedMonthly' | 'Lapsed' | 'None';
   isAttested: boolean;
 }
@@ -34,6 +34,7 @@ export interface Snapshot {
   composition: CompositionEntry[];
   totalReserveUsdCents: number;
   maxSingleCustodianBps?: number;
+  bridgeExposureBps?: number;
   reportCid: string;
   reportHash: string;
   attestorId: string;
@@ -47,6 +48,7 @@ export interface RiskAssessment {
   borrowCapMultiplierBps: number;
   action: RiskAction;
   concentrationBreach: boolean;
+  bridgeBreach: boolean;
   freshnessClass: AssetSummary['freshnessClass'];
 }
 
@@ -109,8 +111,10 @@ export function assessAssetRisk(
   freshnessClass: AssetSummary['freshnessClass'],
   opts: {
     maxSingleCustodianBps?: number;
+    maxBridgeExposureBps?: number;
     lapsedHaircutBps?: number;
     concentrationHaircutBps?: number;
+    bridgeHaircutBps?: number;
     weights?: Record<number, number>;
   } = {},
 ): RiskAssessment {
@@ -120,14 +124,18 @@ export function assessAssetRisk(
       borrowCapMultiplierBps: 0,
       action: 'FreezeNewBorrows',
       concentrationBreach: false,
+      bridgeBreach: false,
       freshnessClass,
     };
   }
   const baseFactor = computeCollateralFactorBps(snap, opts.weights);
   const maxCap = opts.maxSingleCustodianBps ?? 2_500;
+  const maxBridge = opts.maxBridgeExposureBps ?? 5_000;
   const lapsedHaircut = opts.lapsedHaircutBps ?? 500;
   const concHaircut = opts.concentrationHaircutBps ?? 300;
+  const bridgeHaircut = opts.bridgeHaircutBps ?? 200;
   const concentrationBreach = (snap.maxSingleCustodianBps ?? 0) > maxCap;
+  const bridgeBreach = (snap.bridgeExposureBps ?? 0) > maxBridge;
 
   if (freshnessClass === 'Lapsed') {
     return {
@@ -135,15 +143,20 @@ export function assessAssetRisk(
       borrowCapMultiplierBps: 0,
       action: 'FreezeNewBorrows',
       concentrationBreach,
+      bridgeBreach,
       freshnessClass,
     };
   }
-  if (concentrationBreach) {
+  if (concentrationBreach || bridgeBreach) {
+    let haircut = 0;
+    if (concentrationBreach) haircut += concHaircut;
+    if (bridgeBreach) haircut += bridgeHaircut;
     return {
-      collateralFactorBps: Math.max(0, baseFactor - concHaircut),
+      collateralFactorBps: Math.max(0, baseFactor - haircut),
       borrowCapMultiplierBps: 5_000,
       action: 'ThrottleBorrows',
       concentrationBreach,
+      bridgeBreach,
       freshnessClass,
     };
   }
@@ -152,6 +165,7 @@ export function assessAssetRisk(
     borrowCapMultiplierBps: 10_000,
     action: 'Normal',
     concentrationBreach: false,
+    bridgeBreach: false,
     freshnessClass,
   };
 }

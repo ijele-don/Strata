@@ -37,6 +37,7 @@ stellar contract invoke --id "$POL_ID" "${ARGS[@]}" -- init --admin "$ADMIN" --r
 stellar contract invoke --id "$SEP_ID" "${ARGS[@]}" -- init \
   --registry "$REG_ID" \
   --policy "$POL_ID" \
+  --spot_oracle null \
   --base '{"Other":"USD"}' \
   --decimals 7 \
   --resolution 86400

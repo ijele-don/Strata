@@ -74,6 +74,11 @@
             Max custodian {(latest.maxSingleCustodianBps / 100).toFixed(1)}%
           </span>
         {/if}
+        {#if latest.bridgeExposureBps}
+          <span class="badge {risk?.bridgeBreach ? 'issuer' : 'attested'}">
+            Bridge {(latest.bridgeExposureBps / 100).toFixed(1)}%
+          </span>
+        {/if}
         {#if risk}
           <span>
             Risk signal: <strong>{risk.action}</strong>

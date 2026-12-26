@@ -19,6 +19,7 @@ export interface PublishParams {
   composition: Array<[number, number]>; // [ordinal, bps]
   totalReserveUsdCents: string;         // bigint as string
   maxSingleCustodianBps: number;
+  bridgeExposureBps: number;
   reportCid: string;
   reportHashHex: string;                // 64 hex chars
   attestorId: string;
@@ -64,7 +65,17 @@ export class SorobanRelayClient {
     const assetAddr = Address.fromString(params.assetAddress).toScVal();
     const asOfVal = xdr.ScVal.scvU64(xdr.Uint64.fromString(params.asOfUnix.toString()));
     const totalVal = this.u128Val(params.totalReserveUsdCents);
-    const maxCustVal = xdr.ScVal.scvU32(params.maxSingleCustodianBps);
+    // RiskMetrics struct serialized as ScMap with keys sorted alphabetically
+    const riskMetricsVal = xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('bridge_exposure_bps'),
+        val: xdr.ScVal.scvU32(params.bridgeExposureBps),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('max_single_custodian_bps'),
+        val: xdr.ScVal.scvU32(params.maxSingleCustodianBps),
+      }),
+    ]);
     const cidVal = xdr.ScVal.scvString(params.reportCid);
     const hashVal = xdr.ScVal.scvBytes(Buffer.from(params.reportHashHex, 'hex'));
     const attestorVal = xdr.ScVal.scvString(params.attestorId);
@@ -80,7 +91,7 @@ export class SorobanRelayClient {
       asOfVal,
       compositionMap,
       totalVal,
-      maxCustVal,
+      riskMetricsVal,
       cidVal,
       hashVal,
       attestorVal,

@@ -27,6 +27,7 @@ export interface PendingSnapshot {
   composition: Array<[number, number]>;
   totalReserveUsdCents: string;
   maxSingleCustodianBps?: number;
+  bridgeExposureBps?: number;
   attestorId: string;
   attestorSigHex?: string;
   issuerSigHex: string;
@@ -75,6 +76,7 @@ export class PublicationPipeline {
       composition: snapshot.composition,
       totalReserveUsdCents: snapshot.totalReserveUsdCents,
       maxSingleCustodianBps: snapshot.maxSingleCustodianBps ?? 0,
+      bridgeExposureBps: snapshot.bridgeExposureBps ?? 0,
       reportCid: cid,
       reportHashHex: reportHash,
       attestorId: snapshot.attestorId,

@@ -65,5 +65,12 @@ describe('snapToTierSummary and computeCollateralFactorBps', () => {
     expect(lapsed.action).toBe('FreezeNewBorrows');
     expect(lapsed.borrowCapMultiplierBps).toBe(0);
     expect(lapsed.collateralFactorBps).toBe(9_500);
+
+    snap.maxSingleCustodianBps = 1_000;
+    snap.bridgeExposureBps = 10_000;
+    const bridged = assessAssetRisk(snap, 'Daily');
+    expect(bridged.bridgeBreach).toBe(true);
+    expect(bridged.action).toBe('ThrottleBorrows');
+    expect(bridged.collateralFactorBps).toBe(9_800);
   });
 });

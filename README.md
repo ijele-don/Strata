@@ -31,16 +31,16 @@ infrastructure.
 
 ---
 
-## Tier taxonomy (v2)
+## Tier taxonomy (v3)
 
 ```
 Tier 0 — T+0:  InsuredBankCash, ReposOvernight, CentralBankDeposit
 Tier 1 — T+1:  TBillShort, NoteShort, SovereignBillShort
-Tier 2 — T+2:  MMFGovt, MMFPrime, TokenizedFundShare, UninsuredBankCash
-Tier 3 — Var:  TimeDeposits, CommercialPaper, Corporate, Other
+Tier 2 — T+2:  MMFGovt, MMFPrime, TokenizedFundShare, UninsuredBankCash, PerpHedgedCollateral, EquityETF
+Tier 3 — Var:  TimeDeposits, CommercialPaper, Corporate, Other, ExchangeCustody
 ```
 
-Supports multi-currency Stellar assets (`Stablecoin`, `TokenizedFund`, `RegionalAnchor`) and tracks `max_single_custodian_bps` to detect bank concentration risk.
+Supports multi-currency Stellar assets (`Stablecoin`, `TokenizedFund`, `RegionalAnchor`, `SyntheticDollar`, `BridgedDollar`) and tracks `max_single_custodian_bps` and `bridge_exposure_bps` to detect bank concentration and cross-chain bridge risk.
 
 ---
 
@@ -73,8 +73,9 @@ freshness_class(asset) → Daily|AttestedMonthly   ← staleness guard
 | `contracts/attestor-directory` | Rust/Soroban | CPA/BigFour/RegApproved attestor registry |
 | `contracts/composition-registry` | Rust/Soroban | Signed tier snapshots, freshness classes, tier/category queries |
 | `contracts/collateral-policy` | Rust/Soroban | Tier-weighted collateral factor, `assess_asset()` risk signals |
-| `contracts/sep40-adapter` | Rust/Soroban | Drop-in SEP-40 oracle adapter for Blend & Soroban lending |
-| `ingestion/` | Python/FastAPI | GENIUS/Circle/PYUSD/BENJI/`stellar.toml` fetchers, PDF extractor, ML classifier, poller |
+| `contracts/sep40-adapter` | Rust/Soroban | Composite Reflector/Pyth/Chainlink + Strata SEP-40 oracle adapter for Blend v2.1 |
+| `ingestion/` | Python/FastAPI | GENIUS/Circle/PYUSD/USDe/USDT0/YLDS/BENJI/`stellar.toml` fetchers, x402 agent API |
+| `mcp/` | Python | Strata MCP Server (`list_covered_assets`, `get_asset_risk_report`, `compare_stellar_assets`) |
 | `relay/` | TypeScript/Bun | IPFS pinner, Soroban submitter, 6-hour publication pipeline |
 | `web/` | SvelteKit | Tier stacked bar, composition table, snapshot history timeline |
 
@@ -108,12 +109,17 @@ let factor = risk.collateral_factor_bps;
   haircut rather than an abrupt LTV cliff to 0.
 - **Real Stellar issuer adapters & live `stellar.toml` poller.** Includes
   `CircleReserveAdapter` (USDC/EURC), `PyusdReserveAdapter` (Paxos PYUSD),
-  `TokenizedFundAdapter` (BENJI/Ondo), `StellarAnchorAdapter` (EUR, BRL, NGN,
-  ARS regional anchors), `LiveIssuerFetcher` (`POST /ingest/live`),
-  `ingestion/src/poller.py`, and a `/demo/seed` endpoint.
-- **SEP-40 oracle compatibility.** `contracts/sep40-adapter` exposes standard
-  `lastprice`, `price`, `prices`, `assets`, `base`, `decimals`, and `resolution`
-  for drop-in integration with Blend and other Soroban protocols.
+  `SyntheticDollarAdapter` (USDe), `BridgedDollarAdapter` (USDT0),
+  `YieldStablecoinAdapter` (YLDS/MGUSD), `TokenizedFundAdapter` (BENJI/Ondo/JQQQ),
+  `StellarAnchorAdapter` (EUR, BRL, NGN, ARS regional anchors), `LiveIssuerFetcher`
+  (`POST /ingest/live`), `ingestion/src/poller.py`, and `/demo/seed`.
+- **Composite SEP-40 oracle compatibility.** `contracts/sep40-adapter` exposes
+  standard `lastprice`, `price`, `prices`, `assets`, `base`, `decimals`, and
+  `resolution`, optionally multiplying live spot prices from Reflector/Pyth/Chainlink
+  by Strata's `assess_asset()` haircut for Blend v2.1.
+- **x402 & MCP Agent Surface.** `GET /agent/risk-report/{sac}` and
+  `GET /agent/compare` support `x402` Stellar USDC micro-payments, and
+  `mcp/strata_mcp.py` exposes a JSON-RPC 2.0 MCP server for autonomous agents.
 
 ---
 
