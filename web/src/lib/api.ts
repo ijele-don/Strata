@@ -180,3 +180,9 @@ export const listAssets   = ()                         => get<{ assets: AssetSum
 export const getSnapshot  = (assetSac: string)         => get<{ snapshot: Snapshot }>(`/snapshots/${assetSac}/latest`);
 export const getHistory   = (assetSac: string)         => get<{ snapshots: Snapshot[] }>(`/snapshots/${assetSac}/history`);
 export const getCategories = ()                        => get<Record<string, { tier: number; ordinal: number; description: string }>>('/categories');
+
+export async function seedDemoAssets(): Promise<{ seeded: string[]; total_assets: number }> {
+  const r = await fetch(`${BASE}/demo/seed`, { method: 'POST' });
+  if (!r.ok) throw new Error(`/demo/seed HTTP ${r.status}`);
+  return r.json() as Promise<{ seeded: string[]; total_assets: number }>;
+}

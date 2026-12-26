@@ -1,13 +1,31 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { listAssets, type AssetSummary } from '$lib/api';
+  import { listAssets, seedDemoAssets, type AssetSummary } from '$lib/api';
   import AssetCard from '$lib/components/AssetCard.svelte';
 
+  const CLASSES: Array<'All' | AssetSummary['assetClass']> = [
+    'All',
+    'Stablecoin',
+    'SyntheticDollar',
+    'BridgedDollar',
+    'TokenizedFund',
+    'RegionalAnchor',
+  ];
+
   let assets: AssetSummary[] = [];
+  let selectedClass: 'All' | AssetSummary['assetClass'] = 'All';
   let error = '';
   let loading = true;
+  let seeding = false;
 
-  onMount(async () => {
+  $: filteredAssets =
+    selectedClass === 'All'
+      ? assets
+      : assets.filter((a) => a.assetClass === selectedClass);
+
+  async function loadAssets() {
+    loading = true;
+    error = '';
     try {
       const data = await listAssets();
       assets = data.assets;
@@ -16,7 +34,21 @@
     } finally {
       loading = false;
     }
-  });
+  }
+
+  async function handleSeed() {
+    seeding = true;
+    try {
+      await seedDemoAssets();
+      await loadAssets();
+    } catch (e) {
+      error = e instanceof Error ? e.message : 'Failed to seed demo assets';
+    } finally {
+      seeding = false;
+    }
+  }
+
+  onMount(loadAssets);
 </script>
 
 <svelte:head>
@@ -38,12 +70,28 @@
     <div class="error">{error}</div>
   {:else if assets.length === 0}
     <div class="empty">
-      No covered assets yet. Register an asset and publish its first snapshot
-      via the ingestion pipeline.
+      <p>
+        No covered assets yet. Register an asset and publish its first snapshot
+        via the ingestion pipeline, or load the Stellar ecosystem demo set.
+      </p>
+      <button class="seed-btn" on:click={handleSeed} disabled={seeding}>
+        {seeding ? 'Seeding…' : 'Seed Stellar demo assets'}
+      </button>
     </div>
   {:else}
+    <div class="filters">
+      {#each CLASSES as cls}
+        <button
+          class="filter-btn"
+          class:active={selectedClass === cls}
+          on:click={() => (selectedClass = cls)}
+        >
+          {cls}
+        </button>
+      {/each}
+    </div>
     <div class="grid">
-      {#each assets as asset (asset.assetSac)}
+      {#each filteredAssets as asset (asset.assetSac)}
         <AssetCard {asset} />
       {/each}
     </div>
@@ -65,6 +113,28 @@
   .tag { margin: 0.4rem 0 2rem; color: #64748b; }
   .loading, .empty { color: #94a3b8; padding: 2rem 0; }
   .error { color: #dc2626; }
+  .filters { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1.25rem; }
+  .filter-btn {
+    border: 1px solid #cbd5e1;
+    background: #fff;
+    color: #334155;
+    padding: 0.3rem 0.75rem;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+  .filter-btn.active { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .seed-btn {
+    margin-top: 0.75rem;
+    background: #0f172a;
+    color: #fff;
+    border: none;
+    padding: 0.55rem 1rem;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.85rem;
+  }
+  .seed-btn:disabled { opacity: 0.6; cursor: not-allowed; }
   .grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
