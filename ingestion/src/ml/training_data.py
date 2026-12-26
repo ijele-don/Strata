@@ -75,4 +75,20 @@ SYNTHETIC_TRAINING_EXAMPLES: list[tuple[str, str]] = [
     ("Other reserve assets",                                   "Other"),
     ("Miscellaneous",                                          "Other"),
     ("Unclassified reserve assets",                            "Other"),
+
+    # SovereignBillShort (Taxonomy v2)
+    ("Eurozone sovereign treasury bills under 90 days",        "SovereignBillShort"),
+    ("Brazilian LFT short-term sovereign bills",               "SovereignBillShort"),
+    ("Nigerian 91-day sovereign treasury bills",               "SovereignBillShort"),
+    ("Short-dated non-US government treasury bills",           "SovereignBillShort"),
+
+    # CentralBankDeposit (Taxonomy v2)
+    ("ECB deposit facility reserve balance",                   "CentralBankDeposit"),
+    ("Central bank settlement reserve account",                "CentralBankDeposit"),
+    ("Direct central bank liquidity deposit",                  "CentralBankDeposit"),
+
+    # UninsuredBankCash (Taxonomy v2)
+    ("Uninsured commercial bank demand deposits",              "UninsuredBankCash"),
+    ("Cash held above deposit insurance limits at bank",       "UninsuredBankCash"),
+    ("Uninsured cash balances at partner banks",               "UninsuredBankCash"),
 ]

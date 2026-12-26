@@ -106,3 +106,27 @@ def test_canonicalise_rejects_non_positive_reserve() -> None:
             total_reserve_usd_cents=0,
             report_cid="cid", attestor_id="", issuer_sig_hex="",
         )
+
+
+def test_taxonomy_v2_categories_and_concentration() -> None:
+    s, _ = canonicalise(
+        asset_sac="GA_EURC",
+        issuer_id="circle",
+        as_of=date(2026, 12, 1),
+        bps_map={
+            "CentralBankDeposit": 4_000,
+            "SovereignBillShort": 4_000,
+            "UninsuredBankCash": 2_000,
+        },
+        total_reserve_usd_cents=100_000_00,
+        report_cid="cid",
+        attestor_id="deloitte",
+        issuer_sig_hex="aa" * 32,
+        currency="EUR",
+        max_single_custodian_bps=2_200,
+        attestor_sig_hex="bb" * 64,
+    )
+    assert s.taxonomy_version == 2
+    assert s.currency == "EUR"
+    assert s.max_single_custodian_bps == 2_200
+    assert [c["tier"] for c in s.composition] == [1, 0, 2]

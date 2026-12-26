@@ -7,6 +7,8 @@ CREATE TABLE strata_assets (
     asset_sac        TEXT PRIMARY KEY,
     issuer_id        TEXT NOT NULL,
     display_name     TEXT NOT NULL,
+    currency         TEXT NOT NULL DEFAULT 'USD',
+    asset_class      TEXT NOT NULL DEFAULT 'Stablecoin',
     covenant_class   TEXT NOT NULL CHECK (covenant_class IN ('Daily', 'AttestedMonthly')),
     registered_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -55,8 +57,9 @@ CREATE TABLE published_snapshots (
     attestor_id      TEXT NOT NULL DEFAULT '',
     is_attested      BOOLEAN NOT NULL DEFAULT FALSE,
     stellar_tx_hash  TEXT,
-    composition_json JSONB NOT NULL,
-    total_reserve_usd_cents NUMERIC NOT NULL
+    composition_json         JSONB NOT NULL,
+    total_reserve_usd_cents  NUMERIC NOT NULL,
+    max_single_custodian_bps INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX idx_snapshots_asset ON published_snapshots (asset_sac, published_at DESC);

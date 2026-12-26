@@ -17,9 +17,11 @@ PATCH /review-queue/{item_id}
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 import io
 import os
-from typing import Optional
+import re
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +29,12 @@ from pydantic import BaseModel
 
 from ..adapters.genius_disclosure import GeniusDisclosureAdapter
 from ..adapters.pdf_attestation import PDFAttestationAdapter
+from ..adapters.stellar_issuers import (
+    CircleReserveAdapter,
+    StellarAnchorAdapter,
+    TokenizedFundAdapter,
+    _normalise_amounts_to_bps,
+)
 from ..canonicaliser.canonicaliser import canonicalise
 from ..canonicaliser.taxonomy import CANONICAL_CATEGORIES
 from ..db.store import SnapshotStore, create_store
@@ -38,6 +46,8 @@ class AssetRegisterRequest(BaseModel):
     asset_sac: str
     issuer_id: str
     display_name: str = ""
+    currency: str = "USD"
+    asset_class: str = "Stablecoin"
     covenant_class: str = "AttestedMonthly"
 
 
@@ -45,8 +55,22 @@ class GeniusIngestRequest(BaseModel):
     asset_sac: str
     issuer_id: str
     issuer_domain: str
+    currency: str = "USD"
+    max_single_custodian_bps: int = 0
     attestor_id: str = ""
+    attestor_sig_hex: str = ""
     issuer_sig_hex: str = ""
+
+
+class StellarIssuerIngestRequest(BaseModel):
+    adapter: Literal["circle", "tokenized_fund", "stellar_anchor"]
+    asset_sac: str
+    issuer_id: str = ""
+    currency: str = ""
+    attestor_id: str = ""
+    attestor_sig_hex: str = ""
+    issuer_sig_hex: str = ""
+    payload: dict[str, Any]
 
 
 class MarkPublishedRequest(BaseModel):
@@ -113,6 +137,8 @@ def create_app(
                 issuer_id=req.issuer_id,
                 display_name=req.display_name,
                 covenant_class=req.covenant_class,
+                currency=req.currency,
+                asset_class=req.asset_class,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -120,6 +146,8 @@ def create_app(
             "assetSac": rec.asset_sac,
             "issuerId": rec.issuer_id,
             "displayName": rec.display_name,
+            "currency": rec.currency,
+            "assetClass": rec.asset_class,
             "covenantClass": rec.covenant_class,
         }
 
@@ -145,6 +173,9 @@ def create_app(
             report_cid="",
             attestor_id=req.attestor_id,
             issuer_sig_hex=req.issuer_sig_hex or doc.issuer_sig_hex,
+            currency=req.currency,
+            max_single_custodian_bps=req.max_single_custodian_bps,
+            attestor_sig_hex=req.attestor_sig_hex,
         )
         saved = db.save_pending_snapshot(snapshot, sha256)
 
@@ -156,14 +187,61 @@ def create_app(
             "needs_review": False,
         }
 
+    @app.post("/ingest/stellar-issuer")
+    async def ingest_stellar_issuer(req: StellarIssuerIngestRequest) -> dict:
+        """Normalise a Circle, TokenizedFund (BENJI/Ondo), or RegionalAnchor payload."""
+        adapters = {
+            "circle": CircleReserveAdapter(),
+            "tokenized_fund": TokenizedFundAdapter(),
+            "stellar_anchor": StellarAnchorAdapter(),
+        }
+        try:
+            report = adapters[req.adapter].parse(req.payload)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Invalid {req.adapter} payload: {e}")
+
+        snapshot, sha256 = canonicalise(
+            asset_sac=req.asset_sac,
+            issuer_id=req.issuer_id or report.issuer_id,
+            as_of=report.as_of,
+            bps_map=report.bps_map,
+            total_reserve_usd_cents=report.total_reserve_usd_cents,
+            report_cid="",
+            attestor_id=req.attestor_id,
+            issuer_sig_hex=req.issuer_sig_hex,
+            currency=req.currency or report.currency,
+            max_single_custodian_bps=report.max_single_custodian_bps,
+            attestor_sig_hex=req.attestor_sig_hex,
+        )
+        saved = db.save_pending_snapshot(snapshot, sha256)
+        return {
+            "snapshot_id": saved.id,
+            "snapshot": snapshot.model_dump(),
+            "canonical_hash": sha256,
+            "source": req.adapter,
+            "asset_class": report.asset_class,
+            "needs_review": False,
+        }
+
+    def _parse_number(raw: str) -> float:
+        cleaned = re.sub(r"[^0-9.]", "", raw)
+        return float(cleaned) if cleaned else 0.0
+
     @app.post("/ingest/pdf")
     async def ingest_pdf(
         file: UploadFile,
         asset_sac: str = Query(default=""),
+        issuer_id: str = Query(default=""),
+        as_of: Optional[date] = Query(default=None),
+        currency: str = Query(default="USD"),
+        attestor_id: str = Query(default=""),
+        auto_queue: bool = Query(default=False),
     ) -> dict:
         """
         Extract and classify reserve line items from an attestation PDF.
         Rows below the confidence threshold are routed to the review queue.
+        When `auto_queue=True` and all rows are high-confidence, normalises
+        extracted amounts/percentages to 10 000 bps and saves a pending snapshot.
         """
         content = await file.read()
         result = pdf.extract(io.BytesIO(content))
@@ -171,6 +249,7 @@ def create_app(
         rows = []
         needs_review_count = 0
         review_item_ids: list[int] = []
+        cat_amounts: dict[str, float] = {}
         for item in result.line_items:
             c = clf.classify(item.line_text)
             if c.needs_review:
@@ -181,6 +260,9 @@ def create_app(
                     reason="low_confidence",
                 )
                 review_item_ids.append(queued.id)
+            amt = _parse_number(item.raw_amount_text) or _parse_number(item.raw_pct_text)
+            if amt > 0:
+                cat_amounts[c.predicted_code] = cat_amounts.get(c.predicted_code, 0.0) + amt
             rows.append({
                 "line_text": item.line_text,
                 "predicted_code": c.predicted_code,
@@ -190,6 +272,28 @@ def create_app(
                 "raw_pct": item.raw_pct_text,
             })
 
+        snapshot_id: Optional[int] = None
+        if auto_queue and needs_review_count == 0 and cat_amounts and asset_sac:
+            bps_map = _normalise_amounts_to_bps(cat_amounts)
+            total_usd = _parse_number(result.total_reserve_text) or sum(
+                _parse_number(r["raw_amount"]) for r in rows
+            )
+            total_cents = max(100, int(round(total_usd * 100)))
+            snap_date = as_of or datetime.now(timezone.utc).date()
+            snapshot, sha256 = canonicalise(
+                asset_sac=asset_sac,
+                issuer_id=issuer_id or "pdf-issuer",
+                as_of=snap_date,
+                bps_map=bps_map,
+                total_reserve_usd_cents=total_cents,
+                report_cid="",
+                attestor_id=attestor_id or result.attestor_text.lower(),
+                issuer_sig_hex="",
+                currency=currency.upper(),
+            )
+            saved = db.save_pending_snapshot(snapshot, sha256)
+            snapshot_id = saved.id
+
         return {
             "source_hash": result.source_hash,
             "as_of_text": result.as_of_text,
@@ -198,6 +302,7 @@ def create_app(
             "rows": rows,
             "needs_review_count": needs_review_count,
             "review_item_ids": review_item_ids,
+            "snapshot_id": snapshot_id,
         }
 
     @app.get("/snapshots/pending")
@@ -249,6 +354,120 @@ def create_app(
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
         return {"item": item.to_dict()}
+
+    @app.post("/demo/seed")
+    async def seed_demo_assets() -> dict:
+        """Idempotently seed realistic Stellar ecosystem assets & snapshots for demo/dev."""
+        existing = {a["assetSac"] for a in db.list_assets()}
+        today = datetime.now(timezone.utc).date()
+
+        fixtures = [
+            {
+                "asset_sac": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+                "issuer_id": "circle",
+                "display_name": "USD Coin (USDC)",
+                "currency": "USD",
+                "asset_class": "Stablecoin",
+                "covenant_class": "AttestedMonthly",
+                "bps_map": {
+                    "TBillShort": 7_200,
+                    "ReposOvernight": 1_800,
+                    "InsuredBankCash": 800,
+                    "UninsuredBankCash": 200,
+                },
+                "total_cents": 42_000_000_000_00,
+                "max_custodian_bps": 1_200,
+                "attestor_id": "deloitte",
+                "cid": "bafybeiusdc20261201strata",
+            },
+            {
+                "asset_sac": "CDTKPWPLOURQA2SGTKTUQOWRCBZEORB4BWBOMJ3D3ZTQQSGE5F6JBQLV",
+                "issuer_id": "circle",
+                "display_name": "Euro Coin (EURC)",
+                "currency": "EUR",
+                "asset_class": "Stablecoin",
+                "covenant_class": "AttestedMonthly",
+                "bps_map": {
+                    "CentralBankDeposit": 4_500,
+                    "SovereignBillShort": 4_500,
+                    "UninsuredBankCash": 1_000,
+                },
+                "total_cents": 185_000_000_00,
+                "max_custodian_bps": 2_200,
+                "attestor_id": "deloitte",
+                "cid": "bafybeieurc20261201strata",
+            },
+            {
+                "asset_sac": "CBENJIFOBXXSTELLARTOKENIZEDTREASURYFUND0000000000000001",
+                "issuer_id": "franklin-templeton",
+                "display_name": "Franklin OnChain US Gov Money Fund (BENJI)",
+                "currency": "USD",
+                "asset_class": "TokenizedFund",
+                "covenant_class": "Daily",
+                "bps_map": {
+                    "TBillShort": 8_200,
+                    "ReposOvernight": 1_600,
+                    "InsuredBankCash": 200,
+                },
+                "total_cents": 680_000_000_00,
+                "max_custodian_bps": 1_800,
+                "attestor_id": "pwc",
+                "cid": "bafybeibenji20261201strata",
+            },
+            {
+                "asset_sac": "CBRLANCHORSTELLARREGIONALFIAT00000000000000000000000002",
+                "issuer_id": "brla-digital",
+                "display_name": "BRLA Regional Anchor (BRL)",
+                "currency": "BRL",
+                "asset_class": "RegionalAnchor",
+                "covenant_class": "Daily",
+                "bps_map": {
+                    "SovereignBillShort": 6_000,
+                    "UninsuredBankCash": 3_200,
+                    "InsuredBankCash": 800,
+                },
+                "total_cents": 24_000_000_00,
+                "max_custodian_bps": 3_400,  # Triggers concentration warning (>25%)
+                "attestor_id": "",
+                "cid": "bafybeibrla20261201strata",
+            },
+        ]
+
+        seeded = []
+        for fx in fixtures:
+            if fx["asset_sac"] in existing:
+                continue
+            db.register_asset(
+                asset_sac=fx["asset_sac"],
+                issuer_id=fx["issuer_id"],
+                display_name=fx["display_name"],
+                covenant_class=fx["covenant_class"],
+                currency=fx["currency"],
+                asset_class=fx["asset_class"],
+            )
+            snap, sha = canonicalise(
+                asset_sac=fx["asset_sac"],
+                issuer_id=fx["issuer_id"],
+                as_of=today,
+                bps_map=fx["bps_map"],
+                total_reserve_usd_cents=fx["total_cents"],
+                report_cid=fx["cid"],
+                attestor_id=fx["attestor_id"],
+                issuer_sig_hex="ab" * 32,
+                currency=fx["currency"],
+                max_single_custodian_bps=fx["max_custodian_bps"],
+                attestor_sig_hex="cd" * 64 if fx["attestor_id"] else "",
+            )
+            rec = db.save_pending_snapshot(snap, sha)
+            db.mark_snapshot_published(
+                snapshot_id=rec.id,
+                cid=fx["cid"],
+                report_hash=sha,
+                tx_hash=f"demo_tx_{rec.id}",
+            )
+            seeded.append(fx["asset_sac"])
+
+        return {"seeded": seeded, "total_assets": len(db.list_assets())}
 
     return app
 

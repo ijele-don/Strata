@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from enum import IntEnum
 
-TAXONOMY_VERSION = 1
+TAXONOMY_VERSION = 2
 
 
 class Tier(IntEnum):
@@ -38,6 +38,10 @@ CANONICAL_CATEGORIES: dict[str, tuple[Tier, int, str]] = {
     "CommercialPaper":    (Tier.THREE, 8, "Short-term commercial paper"),
     "Corporate":          (Tier.THREE, 9, "Corporate bonds / notes"),
     "Other":              (Tier.THREE, 10, "Other or unclassified reserve assets"),
+    # Taxonomy v2 additions (multi-currency, anchors, uninsured bank risk)
+    "SovereignBillShort": (Tier.ONE,   11, "Non-US sovereign treasury bills ≤ 3 months"),
+    "CentralBankDeposit": (Tier.ZERO,  12, "Central bank reserve or CBDC deposit"),
+    "UninsuredBankCash":  (Tier.TWO,   13, "Uninsured commercial bank deposits"),
 }
 
 # Reverse mapping: ordinal → code

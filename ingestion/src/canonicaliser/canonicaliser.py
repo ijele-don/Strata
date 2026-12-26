@@ -44,12 +44,15 @@ class CanonicalSnapshot(BaseModel):
     taxonomy_version: int
     asset_sac: str
     issuer_id: str
+    currency: str = "USD"
     as_of: str                    # ISO 8601 date string
     total_reserve_usd_cents: int
+    max_single_custodian_bps: int = 0
     composition: list[dict[str, Any]]  # [{ordinal, code, bps, tier}]
     report_cid: str
     attestor_id: str
     is_attested: bool
+    attestor_sig_hex: str = ""
     issuer_sig_hex: str
 
 
@@ -63,6 +66,9 @@ def canonicalise(
     report_cid: str,
     attestor_id: str,
     issuer_sig_hex: str,
+    currency: str = "USD",
+    max_single_custodian_bps: int = 0,
+    attestor_sig_hex: str = "",
 ) -> tuple[CanonicalSnapshot, str]:
     """
     Build and hash a canonical snapshot.
@@ -74,6 +80,10 @@ def canonicalise(
     if total_reserve_usd_cents <= 0:
         raise ValueError(
             f"total_reserve_usd_cents must be positive, got {total_reserve_usd_cents}"
+        )
+    if max_single_custodian_bps < 0 or max_single_custodian_bps > 10_000:
+        raise ValueError(
+            f"max_single_custodian_bps must be in [0, 10000], got {max_single_custodian_bps}"
         )
 
     pairs = bps_map_to_on_chain(bps_map)
@@ -91,12 +101,15 @@ def canonicalise(
         taxonomy_version=TAXONOMY_VERSION,
         asset_sac=asset_sac,
         issuer_id=issuer_id,
+        currency=currency,
         as_of=as_of.isoformat(),
         total_reserve_usd_cents=total_reserve_usd_cents,
+        max_single_custodian_bps=max_single_custodian_bps,
         composition=composition,
         report_cid=report_cid,
         attestor_id=attestor_id,
         is_attested=bool(attestor_id),
+        attestor_sig_hex=attestor_sig_hex,
         issuer_sig_hex=issuer_sig_hex,
     )
 

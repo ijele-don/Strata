@@ -20,18 +20,29 @@ from ..canonicaliser.canonicaliser import CanonicalSnapshot
 DAILY_FRESHNESS_SECS = 26 * 3600
 MONTHLY_FRESHNESS_SECS = 32 * 24 * 3600
 VALID_COVENANT_CLASSES = {"Daily", "AttestedMonthly"}
+VALID_ASSET_CLASSES = {"Stablecoin", "TokenizedFund", "RegionalAnchor"}
 
 
 def compute_freshness_class(
     covenant_class: str,
-    published_at: datetime | None,
+    as_of: date | datetime | None,
+    has_published: bool = True,
     now: datetime | None = None,
 ) -> str:
-    """Mirror on-chain CompositionRegistry.freshness_class logic."""
-    if published_at is None:
+    """
+    Mirror on-chain CompositionRegistry.freshness_class logic.
+
+    Age is measured from `as_of` (report date), not `published_at`.
+    """
+    if not has_published or as_of is None:
         return "None"
     ref = now or datetime.now(timezone.utc)
-    age_secs = max(0.0, (ref - published_at).total_seconds())
+    as_of_dt = (
+        as_of
+        if isinstance(as_of, datetime)
+        else datetime.combine(as_of, time.min, tzinfo=timezone.utc)
+    )
+    age_secs = max(0.0, (ref - as_of_dt).total_seconds())
     if covenant_class == "Daily":
         return "Daily" if age_secs <= DAILY_FRESHNESS_SECS else "Lapsed"
     if covenant_class == "AttestedMonthly":
@@ -46,6 +57,8 @@ class AssetRecord:
     display_name: str
     covenant_class: str
     registered_at: datetime
+    currency: str = "USD"
+    asset_class: str = "Stablecoin"
 
 
 @dataclass
@@ -61,6 +74,9 @@ class SnapshotRecord:
     issuer_sig_hex: str
     canonical_hash: str
     canonical_json: dict[str, Any]
+    currency: str = "USD"
+    max_single_custodian_bps: int = 0
+    attestor_sig_hex: str = ""
     report_cid: str = ""
     report_hash: str = ""
     stellar_tx_hash: str = ""
@@ -69,12 +85,14 @@ class SnapshotRecord:
     def to_web_dict(self) -> dict[str, Any]:
         """Shape expected by `web/src/lib/api.ts` Snapshot interface."""
         return {
+            "currency": self.currency,
             "asOf": self.as_of.isoformat(),
             "publishedAt": (
                 self.published_at.isoformat() if self.published_at else ""
             ),
             "composition": self.composition,
             "totalReserveUsdCents": self.total_reserve_usd_cents,
+            "maxSingleCustodianBps": self.max_single_custodian_bps,
             "reportCid": self.report_cid,
             "reportHash": self.report_hash or self.canonical_hash,
             "attestorId": self.attestor_id,
@@ -90,7 +108,9 @@ class SnapshotRecord:
             "asOfUnix": int(as_of_dt.timestamp()),
             "composition": [[int(c["ordinal"]), int(c["bps"])] for c in self.composition],
             "totalReserveUsdCents": str(self.total_reserve_usd_cents),
+            "maxSingleCustodianBps": self.max_single_custodian_bps,
             "attestorId": self.attestor_id,
+            "attestorSigHex": self.attestor_sig_hex,
             "issuerSigHex": self.issuer_sig_hex,
             "canonicalJson": self.canonical_json,
         }
@@ -129,6 +149,8 @@ class SnapshotStore(Protocol):
         issuer_id: str,
         display_name: str,
         covenant_class: str,
+        currency: str = "USD",
+        asset_class: str = "Stablecoin",
     ) -> AssetRecord: ...
 
     def list_assets(self) -> list[dict[str, Any]]: ...
@@ -182,11 +204,19 @@ class InMemoryStore:
         issuer_id: str,
         display_name: str,
         covenant_class: str,
+        currency: str = "USD",
+        asset_class: str = "Stablecoin",
     ) -> AssetRecord:
         if covenant_class not in VALID_COVENANT_CLASSES:
             raise ValueError(
                 f"covenant_class must be one of {sorted(VALID_COVENANT_CLASSES)}"
             )
+        if asset_class not in VALID_ASSET_CLASSES:
+            raise ValueError(
+                f"asset_class must be one of {sorted(VALID_ASSET_CLASSES)}"
+            )
+        if not currency.strip():
+            raise ValueError("currency must not be empty")
         with self._lock:
             record = AssetRecord(
                 asset_sac=asset_sac,
@@ -194,6 +224,8 @@ class InMemoryStore:
                 display_name=display_name or asset_sac,
                 covenant_class=covenant_class,
                 registered_at=datetime.now(timezone.utc),
+                currency=currency.upper(),
+                asset_class=asset_class,
             )
             self._assets[asset_sac] = record
             return record
@@ -205,12 +237,15 @@ class InMemoryStore:
                 latest = self.get_latest_snapshot(asset.asset_sac)
                 freshness = compute_freshness_class(
                     asset.covenant_class,
-                    latest.published_at if latest else None,
+                    latest.as_of if latest else None,
+                    has_published=latest is not None,
                 )
                 out.append({
                     "assetSac": asset.asset_sac,
                     "issuerId": asset.issuer_id,
                     "displayName": asset.display_name,
+                    "currency": asset.currency,
+                    "assetClass": asset.asset_class,
                     "freshnessClass": freshness,
                     "isAttested": latest.is_attested if latest else False,
                 })
@@ -234,6 +269,9 @@ class InMemoryStore:
                 issuer_sig_hex=snapshot.issuer_sig_hex,
                 canonical_hash=canonical_hash,
                 canonical_json=snapshot.model_dump(),
+                currency=snapshot.currency,
+                max_single_custodian_bps=snapshot.max_single_custodian_bps,
+                attestor_sig_hex=snapshot.attestor_sig_hex,
             )
             self._snapshots[sid] = rec
             return rec
@@ -342,23 +380,31 @@ class PostgresStore:
         issuer_id: str,
         display_name: str,
         covenant_class: str,
+        currency: str = "USD",
+        asset_class: str = "Stablecoin",
     ) -> AssetRecord:
         if covenant_class not in VALID_COVENANT_CLASSES:
             raise ValueError(
                 f"covenant_class must be one of {sorted(VALID_COVENANT_CLASSES)}"
             )
+        if asset_class not in VALID_ASSET_CLASSES:
+            raise ValueError(
+                f"asset_class must be one of {sorted(VALID_ASSET_CLASSES)}"
+            )
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO strata_assets (asset_sac, issuer_id, display_name, covenant_class)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO strata_assets (asset_sac, issuer_id, display_name, currency, asset_class, covenant_class)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT (asset_sac) DO UPDATE
                     SET issuer_id = EXCLUDED.issuer_id,
                         display_name = EXCLUDED.display_name,
+                        currency = EXCLUDED.currency,
+                        asset_class = EXCLUDED.asset_class,
                         covenant_class = EXCLUDED.covenant_class
                 RETURNING registered_at
                 """,
-                (asset_sac, issuer_id, display_name or asset_sac, covenant_class),
+                (asset_sac, issuer_id, display_name or asset_sac, currency.upper(), asset_class, covenant_class),
             )
             (registered_at,) = cur.fetchone()
         return AssetRecord(
@@ -367,17 +413,19 @@ class PostgresStore:
             display_name=display_name or asset_sac,
             covenant_class=covenant_class,
             registered_at=registered_at,
+            currency=currency.upper(),
+            asset_class=asset_class,
         )
 
     def list_assets(self) -> list[dict[str, Any]]:
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT a.asset_sac, a.issuer_id, a.display_name, a.covenant_class,
-                       s.published_at, COALESCE(s.is_attested, FALSE)
+                SELECT a.asset_sac, a.issuer_id, a.display_name, a.currency, a.asset_class,
+                       a.covenant_class, s.as_of, COALESCE(s.is_attested, FALSE)
                 FROM strata_assets a
                 LEFT JOIN LATERAL (
-                    SELECT published_at, is_attested
+                    SELECT as_of, is_attested
                     FROM published_snapshots
                     WHERE asset_sac = a.asset_sac AND stellar_tx_hash IS NOT NULL
                     ORDER BY published_at DESC
@@ -392,8 +440,10 @@ class PostgresStore:
                 "assetSac": r[0],
                 "issuerId": r[1],
                 "displayName": r[2],
-                "freshnessClass": compute_freshness_class(r[3], r[4]),
-                "isAttested": bool(r[5]),
+                "currency": r[3],
+                "assetClass": r[4],
+                "freshnessClass": compute_freshness_class(r[5], r[6], has_published=r[6] is not None),
+                "isAttested": bool(r[7]),
             }
             for r in rows
         ]
@@ -444,7 +494,7 @@ class PostgresStore:
             cur.execute(
                 """
                 SELECT id, asset_sac, as_of, composition_json,
-                       total_reserve_usd_cents, attestor_id
+                       total_reserve_usd_cents, attestor_id, max_single_custodian_bps
                 FROM published_snapshots
                 WHERE stellar_tx_hash IS NULL
                 ORDER BY id ASC
@@ -452,7 +502,7 @@ class PostgresStore:
             )
             rows = cur.fetchall()
         out = []
-        for sid, asset_sac, as_of, comp_json, total_cents, attestor_id in rows:
+        for sid, asset_sac, as_of, comp_json, total_cents, attestor_id, max_cust in rows:
             canonical_json = comp_json if isinstance(comp_json, dict) else json.loads(comp_json)
             as_of_dt = datetime.combine(as_of, time.min, tzinfo=timezone.utc)
             out.append({
@@ -464,7 +514,9 @@ class PostgresStore:
                     for c in canonical_json.get("composition", [])
                 ],
                 "totalReserveUsdCents": str(int(total_cents)),
+                "maxSingleCustodianBps": int(max_cust or 0),
                 "attestorId": attestor_id,
+                "attestorSigHex": canonical_json.get("attestor_sig_hex", ""),
                 "issuerSigHex": canonical_json.get("issuer_sig_hex", ""),
                 "canonicalJson": canonical_json,
             })

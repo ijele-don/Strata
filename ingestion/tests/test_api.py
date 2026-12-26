@@ -37,8 +37,11 @@ def test_health_and_categories() -> None:
 
     r_cats = client.get("/categories")
     assert r_cats.status_code == 200
-    assert len(r_cats.json()) == 11
+    assert len(r_cats.json()) == 14
     assert r_cats.json()["InsuredBankCash"]["tier"] == 0
+    assert r_cats.json()["CentralBankDeposit"]["tier"] == 0
+    assert r_cats.json()["SovereignBillShort"]["tier"] == 1
+    assert r_cats.json()["UninsuredBankCash"]["tier"] == 2
 
 
 def test_full_genius_ingest_publish_and_query_flow() -> None:
@@ -136,3 +139,37 @@ def test_review_queue_workflow() -> None:
     assert client.get("/review-queue").json()["items"] == []
     # Full queue still shows resolved item
     assert len(client.get("/review-queue?pending_only=false").json()["items"]) == 1
+
+
+def test_stellar_issuer_ingest_and_demo_seed() -> None:
+    store = InMemoryStore()
+    app = create_app(store=store)
+    client = TestClient(app)
+
+    # Seed demo assets (idempotent)
+    r_seed = client.post("/demo/seed")
+    assert r_seed.status_code == 200
+    assert r_seed.json()["total_assets"] == 4
+    r_seed2 = client.post("/demo/seed")
+    assert r_seed2.json()["seeded"] == []
+
+    # Ingest a TokenizedFund payload (BENJI)
+    r_fund = client.post("/ingest/stellar-issuer", json={
+        "adapter": "tokenized_fund",
+        "asset_sac": "CD_BENJI_TEST",
+        "attestor_id": "pwc",
+        "attestor_sig_hex": "aa" * 64,
+        "payload": {
+            "issuer_id": "franklin-templeton",
+            "currency": "USD",
+            "as_of": "2026-12-20",
+            "holdings": [
+                {"custodian": "BNY Mellon", "category": "TBillShort", "amount_usd": 80_000_000},
+                {"custodian": "State Street", "category": "ReposOvernight", "amount_usd": 20_000_000},
+            ],
+        },
+    })
+    assert r_fund.status_code == 200
+    snap = r_fund.json()["snapshot"]
+    assert snap["max_single_custodian_bps"] == 8000
+    assert snap["is_attested"] is True
