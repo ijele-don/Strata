@@ -1,115 +1,116 @@
 # Architecture Overview
 
-## Why composition and not just coverage
+## Why composition and risk signals matter
 
-Plimsoll answers a scalar: *is this asset backed?* Strata answers a vector:
-*of the reserve behind this asset, what fraction sits in each settlement
-tier right now?*
+Coverage answers a scalar: *is this asset backed?* Strata answers a vector:
+*of the reserve behind this asset, what fraction sits in each settlement tier, how concentrated is it at a single custodian or bridge, and how should a lending protocol adjust its risk parameters?*
 
-The distinction matters because:
+- **Composition drifts without coverage changing.** Rotating from T-bills into prime MMF shares, uninsured bank deposits, or perp-hedged exchange margin materially changes stress liquidity while keeping headline backing at 100%.
+- **DeFi-safe degradation.** Dropping a collateral factor to `0` on a late PDF report causes cascading liquidations. Strata's `CollateralPolicy.assess_asset()` applies bounded haircuts and issues `borrow_cap_multiplier_bps` + `RiskAction` signals (`Normal`, `ThrottleBorrows`, `FreezeNewBorrows`, `EmergencyReview`).
 
-- **Composition changes without coverage changing.** An issuer can stay 100%
-  covered while rotating from T-bills into prime MMF shares. Same coverage,
-  materially different liquidity in a stress scenario.
-- **Composition is what collateral policy consumes.** A lending protocol prices
-  not "is it covered" but "how much of this reserve liquidates at T+0 vs T+2
-  vs gated behind redemptions." Tier shares feed haircut arithmetic directly.
+---
 
 ## System diagram
 
 ```
-GENIUS monthly disclosures  OCC Form PS-01 (daily)  Attestation PDFs
-         │                           │                      │
-         ▼                           ▼                      ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                  Python Ingestion Service                        │
-│                                                                  │
-│  Adapters: GeniusDisclosureAdapter, PDFAttestationAdapter        │
-│      ↓ raw line items                                            │
-│  ML Classifier (TF-IDF + LR, 11 categories, confidence gate)    │
-│      ↓ classified rows / review-queue overflow                   │
-│  Canonicaliser (deterministic JSON, bps invariant, SHA-256)      │
-│      ↓ CanonicalSnapshot + sha256 hash                           │
-│  PostgreSQL (append-only evidence trail + review queue)          │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │  pending snapshots (HTTP poll)
-                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                  TypeScript Relay                                 │
-│                                                                  │
-│  IPFS Pinner (Pinata) → CID                                      │
-│  SHA-256(canonical JSON) → report_hash                           │
-│  SorobanRelayClient.publishSnapshot() → tx hash                  │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │  publish_snapshot()
-                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    Stellar Soroban                                │
-│                                                                  │
-│  AttestorDirectory  ← register CPA/BigFour/RegApproved firms     │
-│  CompositionRegistry ← indexed snapshots, freshness classes      │
-│      tier_share_bps(asset, Tier::Zero) → u32                     │
-│      freshness_class(asset) → Daily|AttestedMonthly|Lapsed|None  │
-│  CollateralPolicy  ← tier-weighted collateral_factor(asset) → u32│
-│      factor = Σ(tier_weight × tier_share) / 10000                │
-│      assess_asset() → RiskAssessment (gradual haircuts/caps)    │
-│  SEP40Adapter      ← standard SEP-40 oracle (lastprice/price)   │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │  public reads
-                               ▼
-                    SvelteKit Dashboard
-              (tier bars, history timeline, anchor links)
+Circle / PYUSD / USDe / USDT0 / YLDS / BENJI / JQQQ / stellar.toml / PDF / GENIUS
+         │
+         ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                    Python Ingestion Service                          │
+│                                                                      │
+│  Adapters: Circle, PYUSD, USDe, USDT0, YLDS, TokenizedFund,          │
+│            StellarAnchor (stellar.toml), GENIUS JSON, PDF            │
+│      ↓ raw line items                                                │
+│  ML Classifier (TF-IDF + LR, 17 categories, confidence gate)         │
+│      ↓ classified rows / review-queue overflow                       │
+│  Canonicaliser (deterministic JSON, bps = 10 000, SHA-256)           │
+│      ↓ CanonicalSnapshot + report_hash                               │
+│  PostgreSQL / InMemoryStore + x402 Agent API + MCP Server            │
+└──────────────────────────┬───────────────────────┬───────────────────┘
+                           │ pending snapshots     │ x402 / MCP reads
+                           ▼                       ▼
+┌──────────────────────────────────┐    ┌──────────────────────────────┐
+│        TypeScript Relay          │    │  AI Agents / Treasury Bots   │
+│  Pinata IPFS → CID               │    │  GET /agent/risk-report/{id} │
+│  Soroban publish_snapshot()      │    │  GET /agent/compare          │
+└──────────────────────────┬───────┘    │  mcp/strata_mcp.py (stdio)   │
+                           │            └──────────────────────────────┘
+                           ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                         Stellar Soroban                              │
+│                                                                      │
+│  AttestorDirectory   ← Ed25519 keys (BytesN<32>), CPA/BigFour/Reg    │
+│  CompositionRegistry ← Ed25519 verify, monotonic as_of, Taxonomy v3  │
+│  CollateralPolicy    ← assess_asset() → RiskAssessment               │
+│  SEP40Adapter        ← Composite (Reflector/Pyth/Chainlink × Strata) │
+└──────────────────────────┬───────────────────────────────────────────┘
+                           │ public reads
+                           ▼
+                  SvelteKit Dashboard
+    (asset-class filter, tier bars, concentration/bridge badges, history)
 ```
+
+---
 
 ## Reserve tier taxonomy (v3)
 
+| Ordinal | Code | Tier | Settlement | Typical Holdings |
+|---:|---|---|---:|---|
+| `0` | `InsuredBankCash` | Tier 0 | T+0 | FDIC/NCUA insured bank deposits |
+| `1` | `ReposOvernight` | Tier 0 | T+0 | Overnight Treasury reverse repos |
+| `12` | `CentralBankDeposit` | Tier 0 | T+0 | Central bank reserve / ECB deposit facility |
+| `2` | `TBillShort` | Tier 1 | T+1 | US Treasury bills ≤ 3 months |
+| `3` | `NoteShort` | Tier 1 | T+1 | US Treasury notes ≤ 12 months residual |
+| `11` | `SovereignBillShort` | Tier 1 | T+1 | Non-US sovereign T-bills ≤ 3 months (EUR/BRL/NGN) |
+| `4` | `MMFGovt` | Tier 2 | T+2 / gated | Government money market fund shares |
+| `5` | `MMFPrime` | Tier 2 | T+2 / gated | Prime money market fund shares |
+| `6` | `TokenizedFundShare` | Tier 2 | T+2 / gated | Tokenized Treasury/MMF shares (BENJI, Ondo) |
+| `13` | `UninsuredBankCash` | Tier 2 | T+2 / bank risk | Commercial bank cash above deposit insurance |
+| `14` | `PerpHedgedCollateral` | Tier 2 | T+2 / unwind | Delta-neutral perp-hedged collateral (USDe) |
+| `16` | `EquityETF` | Tier 2 | T+2 / market | Tokenized equity/index ETF shares (JQQQ) |
+| `7` | `TimeDeposits` | Tier 3 | Variable | Fixed-term bank deposits / CDs |
+| `8` | `CommercialPaper` | Tier 3 | Variable | Short-term corporate commercial paper |
+| `9` | `Corporate` | Tier 3 | Variable | Investment-grade corporate bonds |
+| `10` | `Other` | Tier 3 | Variable | Unclassified reserve assets |
+| `15` | `ExchangeCustody` | Tier 3 | Variable | CEX / off-exchange derivatives margin custody |
+
+---
+
+## Cryptographic trust model & Soroban hardening
+
+1. **On-chain Ed25519 verification:** When `attestor_id` is non-empty, `CompositionRegistry.publish_snapshot` fetches the attestor's `BytesN<32>` key from `AttestorDirectory`, verifies `record.active`, and executes `env.crypto().ed25519_verify(&record.public_key, &report_hash, &attestor_sig)`. Validly attested snapshots can be submitted permissionlessly.
+2. **Monotonic replay protection:** Every new snapshot must satisfy `as_of > prev.as_of` and `as_of <= ledger_timestamp`.
+3. **True `as_of` freshness:** `freshness_class` measures `ledger_timestamp - snap.as_of` (never `published_at`), preventing stale report re-publication from spoofing freshness.
+4. **TTL management:** All 4 contracts call `extend_ttl(17_280, 518_400)` (~1 day threshold, ~30 day bump) on persistent and instance storage on every write.
+
+---
+
+## Collateral factor & DeFi-safe risk state machine
+
 ```
-Tier 0 (T+0):  InsuredBankCash, ReposOvernight, CentralBankDeposit
-Tier 1 (T+1):  TBillShort, NoteShort, SovereignBillShort
-Tier 2 (T+2):  MMFGovt, MMFPrime, TokenizedFundShare, UninsuredBankCash, PerpHedgedCollateral, EquityETF
-Tier 3 (Var):  TimeDeposits, CommercialPaper, Corporate, Other, ExchangeCustody
+base_factor_bps = Σ (tier_weight_bps[t] × tier_share_bps(asset, t)) / 10_000
 ```
 
-## What a snapshot proves — and what it doesn't
+Default weights: `Tier0 = 10_000`, `Tier1 = 9_800`, `Tier2 = 9_600`, `Tier3 = 8_500`.
 
-A published snapshot proves:
-- If `is_attested` is true, an active registered attestor in `AttestorDirectory`
-  signed `report_hash` with their Ed25519 key (verified on-chain via
-  `env.crypto().ed25519_verify`), and `as_of` is strictly newer than the previous
-  snapshot (replay protection).
-- The composition sums to 10 000 bps — the invariant is enforced on-chain before
-  any snapshot is stored.
-- The source document is content-addressed (CID) with an independent tamper
-  check (SHA-256), both committed on-chain.
+`CollateralPolicy.assess_asset(asset)` evaluates freshness, tier bounds, attestation, single-custodian concentration (`max_single_custodian_bps`), and cross-chain bridge exposure (`bridge_exposure_bps`):
 
-It does **not** prove that the underlying assets exist or are unencumbered.
-That is an attestor's job. The `is_attested` flag and the dual-anchor design
-make this boundary explicit. User-facing copy must state this clearly.
+| Condition | `RiskAction` | `borrow_cap_multiplier_bps` | Collateral Factor Adjustment |
+|---|---|---:|---|
+| `FreshnessClass::None` | `FreezeNewBorrows` | `0` | `0` |
+| `FreshnessClass::Lapsed` | `FreezeNewBorrows` | `0` | `base_factor - lapsed_haircut_bps` (default `500`) |
+| Tier bounds / attestation failed | `EmergencyReview` | `0` | `base_factor - lapsed_haircut_bps` |
+| Custodian or bridge breach | `ThrottleBorrows` | `5_000` (50%) | `base_factor - concentration/bridge haircuts` |
+| All checks pass | `Normal` | `10_000` (100%) | `base_factor` |
 
-## Collateral factor & DeFi-safe risk signals
+---
+
+## Composite SEP-40 Oracle (`SEP40Adapter`)
+
+`SEP40Adapter` implements the standard SEP-40 interface (`base`, `decimals`, `resolution`, `assets`, `lastprice`, `price`, `prices`). When initialized with an external `spot_oracle` (Reflector, Pyth, or Chainlink), `lastprice(asset)` computes:
 
 ```
-base_factor_bps = Σ (tier_weight_bps[t] × tier_share_bps(asset, t)) / 10000
+composite_price = (spot_price_scaled × assessment.collateral_factor_bps) / 10_000
+timestamp       = min(spot.timestamp, snap.as_of)
 ```
-
-Default weights: Tier0=10000, Tier1=9800, Tier2=9600, Tier3=8500.
-
-Instead of dropping `collateral_factor` to 0 on a late report (which can trigger
-cascading liquidations in lending markets), `CollateralPolicy.assess_asset(asset)`
-returns a `RiskAssessment` with a bounded haircut, a `borrow_cap_multiplier_bps`
-(`10_000` normal, `5_000` throttled on custodian concentration breach, `0` to
-freeze new borrows when lapsed), and an explicit `RiskAction`
-(`Normal | ThrottleBorrows | FreezeNewBorrows | EmergencyReview`).
-
-## Freshness gates
-
-| Class | Grace window (from `as_of`) | Source cadence |
-|---|---|---|
-| `Daily` | 26 hours | OCC Form PS-01 / daily RWA & anchor issuers |
-| `AttestedMonthly` | 32 days | GENIUS Act monthly + attestation |
-| `Lapsed` | Exceeded window | `FreezeNewBorrows` + bounded haircut |
-| `None` | No snapshot ever | Returns 0 + `FreezeNewBorrows` |
-
-Age is measured from `as_of` (report date) rather than `published_at` so
-re-publishing an old report cannot spoof freshness. All Soroban contracts
-extend persistent and instance storage TTLs on every state mutation.
