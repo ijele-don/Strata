@@ -48,6 +48,7 @@ class CanonicalSnapshot(BaseModel):
     as_of: str                    # ISO 8601 date string
     total_reserve_usd_cents: int
     max_single_custodian_bps: int = 0
+    bridge_exposure_bps: int = 0
     composition: list[dict[str, Any]]  # [{ordinal, code, bps, tier}]
     report_cid: str
     attestor_id: str
@@ -68,6 +69,7 @@ def canonicalise(
     issuer_sig_hex: str,
     currency: str = "USD",
     max_single_custodian_bps: int = 0,
+    bridge_exposure_bps: int = 0,
     attestor_sig_hex: str = "",
 ) -> tuple[CanonicalSnapshot, str]:
     """
@@ -84,6 +86,10 @@ def canonicalise(
     if max_single_custodian_bps < 0 or max_single_custodian_bps > 10_000:
         raise ValueError(
             f"max_single_custodian_bps must be in [0, 10000], got {max_single_custodian_bps}"
+        )
+    if bridge_exposure_bps < 0 or bridge_exposure_bps > 10_000:
+        raise ValueError(
+            f"bridge_exposure_bps must be in [0, 10000], got {bridge_exposure_bps}"
         )
 
     pairs = bps_map_to_on_chain(bps_map)
@@ -105,6 +111,7 @@ def canonicalise(
         as_of=as_of.isoformat(),
         total_reserve_usd_cents=total_reserve_usd_cents,
         max_single_custodian_bps=max_single_custodian_bps,
+        bridge_exposure_bps=bridge_exposure_bps,
         composition=composition,
         report_cid=report_cid,
         attestor_id=attestor_id,

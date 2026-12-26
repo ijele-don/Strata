@@ -59,7 +59,8 @@ CREATE TABLE published_snapshots (
     stellar_tx_hash  TEXT,
     composition_json         JSONB NOT NULL,
     total_reserve_usd_cents  NUMERIC NOT NULL,
-    max_single_custodian_bps INTEGER NOT NULL DEFAULT 0
+    max_single_custodian_bps INTEGER NOT NULL DEFAULT 0,
+    bridge_exposure_bps      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX idx_snapshots_asset ON published_snapshots (asset_sac, published_at DESC);

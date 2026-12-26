@@ -20,7 +20,13 @@ from ..canonicaliser.canonicaliser import CanonicalSnapshot
 DAILY_FRESHNESS_SECS = 26 * 3600
 MONTHLY_FRESHNESS_SECS = 32 * 24 * 3600
 VALID_COVENANT_CLASSES = {"Daily", "AttestedMonthly"}
-VALID_ASSET_CLASSES = {"Stablecoin", "TokenizedFund", "RegionalAnchor"}
+VALID_ASSET_CLASSES = {
+    "Stablecoin",
+    "TokenizedFund",
+    "RegionalAnchor",
+    "SyntheticDollar",
+    "BridgedDollar",
+}
 
 
 def compute_freshness_class(
@@ -76,6 +82,7 @@ class SnapshotRecord:
     canonical_json: dict[str, Any]
     currency: str = "USD"
     max_single_custodian_bps: int = 0
+    bridge_exposure_bps: int = 0
     attestor_sig_hex: str = ""
     report_cid: str = ""
     report_hash: str = ""
@@ -93,6 +100,7 @@ class SnapshotRecord:
             "composition": self.composition,
             "totalReserveUsdCents": self.total_reserve_usd_cents,
             "maxSingleCustodianBps": self.max_single_custodian_bps,
+            "bridgeExposureBps": self.bridge_exposure_bps,
             "reportCid": self.report_cid,
             "reportHash": self.report_hash or self.canonical_hash,
             "attestorId": self.attestor_id,
@@ -109,6 +117,7 @@ class SnapshotRecord:
             "composition": [[int(c["ordinal"]), int(c["bps"])] for c in self.composition],
             "totalReserveUsdCents": str(self.total_reserve_usd_cents),
             "maxSingleCustodianBps": self.max_single_custodian_bps,
+            "bridgeExposureBps": self.bridge_exposure_bps,
             "attestorId": self.attestor_id,
             "attestorSigHex": self.attestor_sig_hex,
             "issuerSigHex": self.issuer_sig_hex,
@@ -271,6 +280,7 @@ class InMemoryStore:
                 canonical_json=snapshot.model_dump(),
                 currency=snapshot.currency,
                 max_single_custodian_bps=snapshot.max_single_custodian_bps,
+                bridge_exposure_bps=snapshot.bridge_exposure_bps,
                 attestor_sig_hex=snapshot.attestor_sig_hex,
             )
             self._snapshots[sid] = rec
@@ -494,7 +504,8 @@ class PostgresStore:
             cur.execute(
                 """
                 SELECT id, asset_sac, as_of, composition_json,
-                       total_reserve_usd_cents, attestor_id, max_single_custodian_bps
+                       total_reserve_usd_cents, attestor_id, max_single_custodian_bps,
+                       bridge_exposure_bps
                 FROM published_snapshots
                 WHERE stellar_tx_hash IS NULL
                 ORDER BY id ASC
@@ -502,7 +513,7 @@ class PostgresStore:
             )
             rows = cur.fetchall()
         out = []
-        for sid, asset_sac, as_of, comp_json, total_cents, attestor_id, max_cust in rows:
+        for sid, asset_sac, as_of, comp_json, total_cents, attestor_id, max_cust, bridge_bps in rows:
             canonical_json = comp_json if isinstance(comp_json, dict) else json.loads(comp_json)
             as_of_dt = datetime.combine(as_of, time.min, tzinfo=timezone.utc)
             out.append({
@@ -515,6 +526,7 @@ class PostgresStore:
                 ],
                 "totalReserveUsdCents": str(int(total_cents)),
                 "maxSingleCustodianBps": int(max_cust or 0),
+                "bridgeExposureBps": int(bridge_bps or 0),
                 "attestorId": attestor_id,
                 "attestorSigHex": canonical_json.get("attestor_sig_hex", ""),
                 "issuerSigHex": canonical_json.get("issuer_sig_hex", ""),

@@ -91,4 +91,16 @@ SYNTHETIC_TRAINING_EXAMPLES: list[tuple[str, str]] = [
     ("Uninsured commercial bank demand deposits",              "UninsuredBankCash"),
     ("Cash held above deposit insurance limits at bank",       "UninsuredBankCash"),
     ("Uninsured cash balances at partner banks",               "UninsuredBankCash"),
+
+    # PerpHedgedCollateral (Taxonomy v3)
+    ("Delta-neutral perpetual futures hedged spot ETH",        "PerpHedgedCollateral"),
+    ("Perp-hedged synthetic dollar backing collateral",        "PerpHedgedCollateral"),
+
+    # ExchangeCustody (Taxonomy v3)
+    ("Off-exchange settlement margin custody",                 "ExchangeCustody"),
+    ("Centralized exchange derivatives margin collateral",     "ExchangeCustody"),
+
+    # EquityETF (Taxonomy v3)
+    ("Tokenized Nasdaq-100 equity ETF shares",                 "EquityETF"),
+    ("On-chain index ETF collateral shares",                   "EquityETF"),
 ]

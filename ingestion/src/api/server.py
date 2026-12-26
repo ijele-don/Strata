@@ -23,7 +23,7 @@ import os
 import re
 from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile
+from fastapi import FastAPI, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -31,10 +31,13 @@ from ..adapters.genius_disclosure import GeniusDisclosureAdapter
 from ..adapters.live_fetchers import LiveIssuerFetcher, LiveSource
 from ..adapters.pdf_attestation import PDFAttestationAdapter
 from ..adapters.stellar_issuers import (
+    BridgedDollarAdapter,
     CircleReserveAdapter,
     PyusdReserveAdapter,
     StellarAnchorAdapter,
+    SyntheticDollarAdapter,
     TokenizedFundAdapter,
+    YieldStablecoinAdapter,
     _normalise_amounts_to_bps,
 )
 from ..canonicaliser.canonicaliser import canonicalise
@@ -42,6 +45,7 @@ from ..canonicaliser.taxonomy import CANONICAL_CATEGORIES
 from ..db.store import SnapshotStore, create_store
 from ..ml.classifier import ReserveLineClassifier
 from ..review.queue import ReviewQueueService
+from .x402 import X402Config, require_x402
 
 
 class AssetRegisterRequest(BaseModel):
@@ -65,7 +69,15 @@ class GeniusIngestRequest(BaseModel):
 
 
 class StellarIssuerIngestRequest(BaseModel):
-    adapter: Literal["circle", "pyusd", "tokenized_fund", "stellar_anchor"]
+    adapter: Literal[
+        "circle",
+        "pyusd",
+        "tokenized_fund",
+        "stellar_anchor",
+        "synthetic_dollar",
+        "bridged_dollar",
+        "yield_stablecoin",
+    ]
     asset_sac: str
     issuer_id: str = ""
     currency: str = ""
@@ -103,6 +115,7 @@ def create_app(
     genius_adapter: Optional[GeniusDisclosureAdapter] = None,
     pdf_adapter: Optional[PDFAttestationAdapter] = None,
     live_fetcher: Optional[LiveIssuerFetcher] = None,
+    x402_config: Optional[X402Config] = None,
 ) -> FastAPI:
     app = FastAPI(
         title="Strata Ingestion Service",
@@ -127,6 +140,7 @@ def create_app(
     genius = genius_adapter or GeniusDisclosureAdapter()
     pdf = pdf_adapter or PDFAttestationAdapter()
     live = live_fetcher or LiveIssuerFetcher()
+    x402 = x402_config or X402Config.from_env()
     review_queue = ReviewQueueService(db)
 
     @app.get("/health")
@@ -211,6 +225,9 @@ def create_app(
             "pyusd": PyusdReserveAdapter(),
             "tokenized_fund": TokenizedFundAdapter(),
             "stellar_anchor": StellarAnchorAdapter(),
+            "synthetic_dollar": SyntheticDollarAdapter(),
+            "bridged_dollar": BridgedDollarAdapter(),
+            "yield_stablecoin": YieldStablecoinAdapter(),
         }
         try:
             report = adapters[req.adapter].parse(req.payload)
@@ -228,6 +245,7 @@ def create_app(
             issuer_sig_hex=req.issuer_sig_hex,
             currency=req.currency or report.currency,
             max_single_custodian_bps=report.max_single_custodian_bps,
+            bridge_exposure_bps=report.bridge_exposure_bps,
             attestor_sig_hex=req.attestor_sig_hex,
         )
         saved = db.save_pending_snapshot(snapshot, sha256)
@@ -503,6 +521,75 @@ def create_app(
                 "attestor_id": "kpmg",
                 "cid": "bafybeipyusd20261201strata",
             },
+            {
+                "asset_sac": "CUSDEETHENASTELLARSYNTHETICDOLLAR000000000000000000000004",
+                "issuer_id": "ethena",
+                "display_name": "Ethena USDe",
+                "currency": "USD",
+                "asset_class": "SyntheticDollar",
+                "covenant_class": "Daily",
+                "bps_map": {
+                    "PerpHedgedCollateral": 7_500,
+                    "ExchangeCustody": 1_500,
+                    "InsuredBankCash": 1_000,
+                },
+                "total_cents": 5_400_000_000_00,
+                "max_custodian_bps": 2_400,
+                "bridge_exposure_bps": 10_000,
+                "attestor_id": "",
+                "cid": "bafybeiusde20261201strata",
+            },
+            {
+                "asset_sac": "CUSDT0LAYERZEROSTELLARBRIDGEDDOLLAR00000000000000000000005",
+                "issuer_id": "tether-usdt0",
+                "display_name": "Tether Omnichain (USDT0)",
+                "currency": "USD",
+                "asset_class": "BridgedDollar",
+                "covenant_class": "AttestedMonthly",
+                "bps_map": {
+                    "TBillShort": 8_100,
+                    "ReposOvernight": 1_100,
+                    "UninsuredBankCash": 800,
+                },
+                "total_cents": 3_100_000_000_00,
+                "max_custodian_bps": 1_800,
+                "bridge_exposure_bps": 10_000,
+                "attestor_id": "bdo",
+                "cid": "bafybeiusdt020261201strata",
+            },
+            {
+                "asset_sac": "CYLDSFIGUREYIELDSTABLECOINSTELLAR000000000000000000000006",
+                "issuer_id": "figure-ylds",
+                "display_name": "Figure YLDS",
+                "currency": "USD",
+                "asset_class": "Stablecoin",
+                "covenant_class": "Daily",
+                "bps_map": {
+                    "MMFGovt": 6_500,
+                    "TBillShort": 3_000,
+                    "InsuredBankCash": 500,
+                },
+                "total_cents": 450_000_000_00,
+                "max_custodian_bps": 1_400,
+                "attestor_id": "deloitte",
+                "cid": "bafybeiylds20261201strata",
+            },
+            {
+                "asset_sac": "CJQQQJANUSTOKENIZEDEQUITYETFSTELLAR0000000000000000000007",
+                "issuer_id": "janus-henderson",
+                "display_name": "Tokenized Equity ETF (JQQQ)",
+                "currency": "USD",
+                "asset_class": "TokenizedFund",
+                "covenant_class": "Daily",
+                "bps_map": {
+                    "EquityETF": 9_700,
+                    "InsuredBankCash": 300,
+                },
+                "total_cents": 190_000_000_00,
+                "max_custodian_bps": 2_000,
+                "attestor_id": "pwc",
+                "cid": "bafybeijqqq20261201strata",
+            },
         ]
 
         seeded = []
@@ -528,6 +615,7 @@ def create_app(
                 issuer_sig_hex="ab" * 32,
                 currency=fx["currency"],
                 max_single_custodian_bps=fx["max_custodian_bps"],
+                bridge_exposure_bps=fx.get("bridge_exposure_bps", 0),
                 attestor_sig_hex="cd" * 64 if fx["attestor_id"] else "",
             )
             rec = db.save_pending_snapshot(snap, sha)
@@ -540,6 +628,34 @@ def create_app(
             seeded.append(fx["asset_sac"])
 
         return {"seeded": seeded, "total_assets": len(db.list_assets())}
+
+    @app.get("/agent/risk-report/{asset_sac}")
+    async def agent_risk_report(
+        asset_sac: str,
+        x_payment: Optional[str] = Header(default=None, alias="X-PAYMENT"),
+    ) -> dict:
+        """x402-gated AI-agent risk report for a single Stellar asset SAC."""
+        require_x402(x402, f"/agent/risk-report/{asset_sac}", x_payment)
+        from mcp.strata_mcp import build_risk_report
+
+        report = build_risk_report(db, asset_sac)
+        if "error" in report:
+            raise HTTPException(status_code=404, detail=report["error"])
+        return report
+
+    @app.get("/agent/compare")
+    async def agent_compare_assets(
+        assets: str = Query(description="Comma-separated asset SACs"),
+        x_payment: Optional[str] = Header(default=None, alias="X-PAYMENT"),
+    ) -> dict:
+        """x402-gated AI-agent comparison across multiple Stellar assets."""
+        require_x402(x402, "/agent/compare", x_payment)
+        from mcp.strata_mcp import build_risk_report
+
+        sacs = [s.strip() for s in assets.split(",") if s.strip()]
+        if not sacs:
+            raise HTTPException(status_code=400, detail="Provide at least one asset SAC")
+        return {"comparisons": [build_risk_report(db, s) for s in sacs]}
 
     return app
 

@@ -58,6 +58,7 @@ class NormalisedReserveReport(BaseModel):
     total_reserve_usd_cents: int
     bps_map: dict[str, int]
     max_single_custodian_bps: int
+    bridge_exposure_bps: int = 0
 
 
 # ── 1. Circle USDC / EURC Adapter ─────────────────────────────────────────────
@@ -221,6 +222,131 @@ class StellarAnchorAdapter:
             issuer_id=doc.issuer_id,
             currency=doc.currency.upper(),
             asset_class="RegionalAnchor",
+            as_of=doc.as_of,
+            total_reserve_usd_cents=int(round(total_usd * 100)),
+            bps_map=bps_map,
+            max_single_custodian_bps=max_cust_bps,
+        )
+
+
+# ── 4. Synthetic Dollar Adapter (USDe) ────────────────────────────────────────
+
+class SyntheticDollarPayload(BaseModel):
+    issuer_id: str = "ethena"
+    currency: str = "USD"
+    as_of: date
+    perp_hedged_collateral_usd: float = Field(ge=0, default=0)
+    exchange_custody_usd: float = Field(ge=0, default=0)
+    liquid_stablecoin_usd: float = Field(ge=0, default=0)
+    custodian_usd: dict[str, float] = Field(default_factory=dict)
+    bridge_exposure_bps: int = Field(ge=0, le=10_000, default=0)
+
+
+class SyntheticDollarAdapter:
+    def parse(self, payload: dict[str, Any]) -> NormalisedReserveReport:
+        doc = SyntheticDollarPayload.model_validate(payload)
+        amounts = {
+            "PerpHedgedCollateral": doc.perp_hedged_collateral_usd,
+            "ExchangeCustody": doc.exchange_custody_usd,
+            "InsuredBankCash": doc.liquid_stablecoin_usd,
+        }
+        total_usd = sum(amounts.values())
+        if total_usd <= 0:
+            raise ValueError("Synthetic dollar reserve total must be positive")
+
+        bps_map = _normalise_amounts_to_bps(amounts)
+        max_cust_usd = max(doc.custodian_usd.values(), default=0.0)
+        max_cust_bps = min(10_000, int(round((max_cust_usd / total_usd) * 10_000)))
+
+        return NormalisedReserveReport(
+            issuer_id=doc.issuer_id,
+            currency=doc.currency.upper(),
+            asset_class="SyntheticDollar",
+            as_of=doc.as_of,
+            total_reserve_usd_cents=int(round(total_usd * 100)),
+            bps_map=bps_map,
+            max_single_custodian_bps=max_cust_bps,
+            bridge_exposure_bps=doc.bridge_exposure_bps,
+        )
+
+
+# ── 5. Bridged Dollar Adapter (USDT0 via LayerZero / Axelar) ──────────────────
+
+class BridgedDollarPayload(BaseModel):
+    issuer_id: str = "tether-usdt0"
+    currency: str = "USD"
+    as_of: date
+    bridge_exposure_bps: int = Field(ge=0, le=10_000, default=10_000)
+    holdings: list[CustodianHolding]
+
+
+class BridgedDollarAdapter:
+    def parse(self, payload: dict[str, Any]) -> NormalisedReserveReport:
+        doc = BridgedDollarPayload.model_validate(payload)
+        if not doc.holdings:
+            raise ValueError("Bridged dollar holdings must not be empty")
+
+        by_cat: dict[str, float] = {}
+        by_custodian: dict[str, float] = {}
+        total_usd = 0.0
+        for h in doc.holdings:
+            by_cat[h.category] = by_cat.get(h.category, 0.0) + h.amount_usd
+            by_custodian[h.custodian] = by_custodian.get(h.custodian, 0.0) + h.amount_usd
+            total_usd += h.amount_usd
+
+        if total_usd <= 0:
+            raise ValueError("Bridged dollar reserve total must be positive")
+
+        bps_map = _normalise_amounts_to_bps(by_cat)
+        max_cust_usd = max(by_custodian.values(), default=0.0)
+        max_cust_bps = min(10_000, int(round((max_cust_usd / total_usd) * 10_000)))
+
+        return NormalisedReserveReport(
+            issuer_id=doc.issuer_id,
+            currency=doc.currency.upper(),
+            asset_class="BridgedDollar",
+            as_of=doc.as_of,
+            total_reserve_usd_cents=int(round(total_usd * 100)),
+            bps_map=bps_map,
+            max_single_custodian_bps=max_cust_bps,
+            bridge_exposure_bps=doc.bridge_exposure_bps,
+        )
+
+
+# ── 6. Yield-Bearing Stablecoin Adapter (YLDS / MGUSD) ────────────────────────
+
+class YieldStablecoinPayload(BaseModel):
+    issuer_id: str = "figure-ylds"
+    currency: str = "USD"
+    as_of: date
+    holdings: list[CustodianHolding]
+
+
+class YieldStablecoinAdapter:
+    def parse(self, payload: dict[str, Any]) -> NormalisedReserveReport:
+        doc = YieldStablecoinPayload.model_validate(payload)
+        if not doc.holdings:
+            raise ValueError("Yield stablecoin holdings must not be empty")
+
+        by_cat: dict[str, float] = {}
+        by_custodian: dict[str, float] = {}
+        total_usd = 0.0
+        for h in doc.holdings:
+            by_cat[h.category] = by_cat.get(h.category, 0.0) + h.amount_usd
+            by_custodian[h.custodian] = by_custodian.get(h.custodian, 0.0) + h.amount_usd
+            total_usd += h.amount_usd
+
+        if total_usd <= 0:
+            raise ValueError("Yield stablecoin reserve total must be positive")
+
+        bps_map = _normalise_amounts_to_bps(by_cat)
+        max_cust_usd = max(by_custodian.values(), default=0.0)
+        max_cust_bps = min(10_000, int(round((max_cust_usd / total_usd) * 10_000)))
+
+        return NormalisedReserveReport(
+            issuer_id=doc.issuer_id,
+            currency=doc.currency.upper(),
+            asset_class="Stablecoin",
             as_of=doc.as_of,
             total_reserve_usd_cents=int(round(total_usd * 100)),
             bps_map=bps_map,

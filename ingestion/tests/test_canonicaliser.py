@@ -126,7 +126,7 @@ def test_taxonomy_v2_categories_and_concentration() -> None:
         max_single_custodian_bps=2_200,
         attestor_sig_hex="bb" * 64,
     )
-    assert s.taxonomy_version == 2
+    assert s.taxonomy_version == 3
     assert s.currency == "EUR"
     assert s.max_single_custodian_bps == 2_200
     assert [c["tier"] for c in s.composition] == [1, 0, 2]

@@ -37,7 +37,7 @@ def test_health_and_categories() -> None:
 
     r_cats = client.get("/categories")
     assert r_cats.status_code == 200
-    assert len(r_cats.json()) == 14
+    assert len(r_cats.json()) == 17
     assert r_cats.json()["InsuredBankCash"]["tier"] == 0
     assert r_cats.json()["CentralBankDeposit"]["tier"] == 0
     assert r_cats.json()["SovereignBillShort"]["tier"] == 1
@@ -149,7 +149,7 @@ def test_stellar_issuer_ingest_and_demo_seed() -> None:
     # Seed demo assets (idempotent)
     r_seed = client.post("/demo/seed")
     assert r_seed.status_code == 200
-    assert r_seed.json()["total_assets"] == 5
+    assert r_seed.json()["total_assets"] == 9
     r_seed2 = client.post("/demo/seed")
     assert r_seed2.json()["seeded"] == []
 
