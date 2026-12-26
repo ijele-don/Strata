@@ -18,9 +18,11 @@ export interface PublishParams {
   asOfUnix: number;
   composition: Array<[number, number]>; // [ordinal, bps]
   totalReserveUsdCents: string;         // bigint as string
+  maxSingleCustodianBps: number;
   reportCid: string;
   reportHashHex: string;                // 64 hex chars
   attestorId: string;
+  attestorSigHex: string;               // 128 hex chars (64-byte Ed25519 sig)
   issuerSigHashHex: string;             // 64 hex chars
   contractId: string;
 }
@@ -62,9 +64,13 @@ export class SorobanRelayClient {
     const assetAddr = Address.fromString(params.assetAddress).toScVal();
     const asOfVal = xdr.ScVal.scvU64(xdr.Uint64.fromString(params.asOfUnix.toString()));
     const totalVal = this.u128Val(params.totalReserveUsdCents);
+    const maxCustVal = xdr.ScVal.scvU32(params.maxSingleCustodianBps);
     const cidVal = xdr.ScVal.scvString(params.reportCid);
     const hashVal = xdr.ScVal.scvBytes(Buffer.from(params.reportHashHex, 'hex'));
     const attestorVal = xdr.ScVal.scvString(params.attestorId);
+    const attestorSigVal = xdr.ScVal.scvBytes(
+      Buffer.from(params.attestorSigHex || '0'.repeat(128), 'hex'),
+    );
     const issuerSigVal = xdr.ScVal.scvBytes(Buffer.from(params.issuerSigHashHex, 'hex'));
 
     const contract = new Contract(params.contractId);
@@ -74,9 +80,11 @@ export class SorobanRelayClient {
       asOfVal,
       compositionMap,
       totalVal,
+      maxCustVal,
       cidVal,
       hashVal,
       attestorVal,
+      attestorSigVal,
       issuerSigVal,
     );
 

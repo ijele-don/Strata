@@ -26,7 +26,9 @@ export interface PendingSnapshot {
   asOfUnix: number;
   composition: Array<[number, number]>;
   totalReserveUsdCents: string;
+  maxSingleCustodianBps?: number;
   attestorId: string;
+  attestorSigHex?: string;
   issuerSigHex: string;
   canonicalJson: unknown;
 }
@@ -72,9 +74,11 @@ export class PublicationPipeline {
       asOfUnix: snapshot.asOfUnix,
       composition: snapshot.composition,
       totalReserveUsdCents: snapshot.totalReserveUsdCents,
+      maxSingleCustodianBps: snapshot.maxSingleCustodianBps ?? 0,
       reportCid: cid,
       reportHashHex: reportHash,
       attestorId: snapshot.attestorId,
+      attestorSigHex: snapshot.attestorSigHex || '0'.repeat(128),
       issuerSigHashHex: snapshot.issuerSigHex || '0'.repeat(64),
       contractId: this.contractId,
     });

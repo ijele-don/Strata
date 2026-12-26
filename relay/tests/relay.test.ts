@@ -51,11 +51,15 @@ describe('PublicationPipeline', () => {
       [4, 2500],
     ],
     totalReserveUsdCents: '4200000000000',
+    maxSingleCustodianBps: 1500,
     attestorId: 'deloitte',
+    attestorSigHex: 'cd'.repeat(64),
     issuerSigHex: 'ab'.repeat(32),
     canonicalJson: {
-      taxonomy_version: 1,
+      taxonomy_version: 2,
       asset_sac: 'CD_USDC_SAC',
+      currency: 'USD',
+      max_single_custodian_bps: 1500,
       composition: [{ ordinal: 0, code: 'InsuredBankCash', bps: 2500, tier: 0 }],
     },
   };
