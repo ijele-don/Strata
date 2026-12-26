@@ -1238,6 +1238,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
+name = "sep40-adapter"
+version = "0.1.0"
+dependencies = [
+ "attestor-directory",
+ "collateral-policy",
+ "composition-registry",
+ "ed25519-dalek",
+ "soroban-sdk",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
