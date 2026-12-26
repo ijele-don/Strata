@@ -4,6 +4,7 @@ members = [
     "contracts/composition-registry",
     "contracts/attestor-directory",
     "contracts/collateral-policy",
+    "contracts/sep40-adapter",
 ]
 
 [workspace.dependencies]
