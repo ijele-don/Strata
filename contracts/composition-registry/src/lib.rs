@@ -185,6 +185,31 @@ pub struct CompositionSnapshot {
     pub issuer_sig_hash: BytesN<32>,
 }
 
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LicenseClass {
+    CPA,
+    BigFour,
+    RegApproved,
+    Issuer,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct AttestorRecord {
+    pub attestor_id: String,
+    pub display_name: String,
+    pub public_key: BytesN<32>,
+    pub license_class: LicenseClass,
+    pub registered_at: u64,
+    pub active: bool,
+}
+
+#[soroban_sdk::contractclient(name = "AttestorDirectoryClient")]
+pub trait AttestorDirectoryInterface {
+    fn get_attestor(env: Env, attestor_id: String) -> AttestorRecord;
+}
+
 // ── Events ────────────────────────────────────────────────────────────────────
 
 const EVT_SNAPSHOT: Symbol = symbol_short!("SNAP");
@@ -382,7 +407,7 @@ impl CompositionRegistry {
             .expect("not initialised");
         let empty_id: String = String::from_str(&env, "");
         let is_attested = if attestor_id != empty_id {
-            let dir = attestor_directory::AttestorDirectoryClient::new(&env, &dir_addr);
+            let dir = AttestorDirectoryClient::new(&env, &dir_addr);
             let record = dir.get_attestor(&attestor_id);
             if !record.active {
                 panic!("attestor_id is not an active registered attestor");
@@ -390,7 +415,7 @@ impl CompositionRegistry {
             let msg = Bytes::from_slice(&env, &report_hash.to_array());
             env.crypto()
                 .ed25519_verify(&record.public_key, &msg, &attestor_sig);
-            let attested = record.license_class != attestor_directory::LicenseClass::Issuer;
+            let attested = record.license_class != LicenseClass::Issuer;
             if !attested {
                 Self::require_admin(&env);
             }

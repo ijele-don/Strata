@@ -44,12 +44,50 @@
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short,
-    Address, Env, Map, Symbol,
+    Address, BytesN, Env, Map, String, Symbol,
 };
 
-use composition_registry::{
-    CompositionRegistryClient, FreshnessClass, Tier,
-};
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Tier {
+    Zero,
+    One,
+    Two,
+    Three,
+}
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FreshnessClass {
+    Daily,
+    AttestedMonthly,
+    Lapsed,
+    None,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct CompositionSnapshot {
+    pub taxonomy_version: u32,
+    pub as_of: u64,
+    pub published_at: u64,
+    pub composition: Map<u32, u32>,
+    pub total_reserve_usd_cents: u128,
+    pub max_single_custodian_bps: u32,
+    pub bridge_exposure_bps: u32,
+    pub report_cid: String,
+    pub report_hash: BytesN<32>,
+    pub attestor_id: String,
+    pub is_attested: bool,
+    pub issuer_sig_hash: BytesN<32>,
+}
+
+#[soroban_sdk::contractclient(name = "CompositionRegistryClient")]
+pub trait CompositionRegistryInterface {
+    fn freshness_class(env: Env, asset: Address) -> FreshnessClass;
+    fn latest_snapshot(env: Env, asset: Address) -> CompositionSnapshot;
+    fn tier_share_bps(env: Env, asset: Address, tier: Tier) -> u32;
+}
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 

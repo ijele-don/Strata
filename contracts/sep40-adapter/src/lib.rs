@@ -10,13 +10,69 @@
 
 #![no_std]
 
-use collateral_policy::CollateralPolicyClient;
-use composition_registry::{
-    CompositionRegistryClient, CompositionSnapshot, FreshnessClass,
-};
 use soroban_sdk::{
-    contract, contractimpl, contracttype, Address, Env, Map, Symbol, Vec,
+    contract, contractimpl, contracttype, Address, BytesN, Env, Map, String, Symbol, Vec,
 };
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum FreshnessClass {
+    Daily,
+    AttestedMonthly,
+    Lapsed,
+    None,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct CompositionSnapshot {
+    pub taxonomy_version: u32,
+    pub as_of: u64,
+    pub published_at: u64,
+    pub composition: Map<u32, u32>,
+    pub total_reserve_usd_cents: u128,
+    pub max_single_custodian_bps: u32,
+    pub bridge_exposure_bps: u32,
+    pub report_cid: String,
+    pub report_hash: BytesN<32>,
+    pub attestor_id: String,
+    pub is_attested: bool,
+    pub issuer_sig_hash: BytesN<32>,
+}
+
+#[contracttype]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RiskAction {
+    Normal,
+    ThrottleBorrows,
+    FreezeNewBorrows,
+    EmergencyReview,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct RiskAssessment {
+    pub collateral_factor_bps: u32,
+    pub borrow_cap_multiplier_bps: u32,
+    pub action: RiskAction,
+    pub concentration_breach: bool,
+    pub bridge_breach: bool,
+    pub freshness: FreshnessClass,
+}
+
+#[soroban_sdk::contractclient(name = "CompositionRegistryClient")]
+pub trait CompositionRegistryInterface {
+    fn all_assets(env: Env) -> Vec<Address>;
+    fn freshness_class(env: Env, asset: Address) -> FreshnessClass;
+    fn latest_snapshot(env: Env, asset: Address) -> CompositionSnapshot;
+    fn snapshot_history(env: Env, asset: Address) -> Vec<CompositionSnapshot>;
+}
+
+#[soroban_sdk::contractclient(name = "CollateralPolicyClient")]
+pub trait CollateralPolicyInterface {
+    fn assess_asset(env: Env, asset: Address) -> RiskAssessment;
+    fn get_tier_weights(env: Env) -> Map<u32, u32>;
+}
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -401,7 +457,7 @@ mod tests {
             &String::from_str(env, "circle"),
             &String::from_str(env, "USD"),
             &composition_registry::AssetClass::Stablecoin,
-            &FreshnessClass::AttestedMonthly,
+            &composition_registry::FreshnessClass::AttestedMonthly,
         );
 
         World { reg, oracle, asset, sk }

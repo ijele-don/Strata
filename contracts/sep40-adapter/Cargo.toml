@@ -9,8 +9,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 soroban-sdk = { workspace = true }
-composition-registry = { path = "../composition-registry" }
-collateral-policy = { path = "../collateral-policy" }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
