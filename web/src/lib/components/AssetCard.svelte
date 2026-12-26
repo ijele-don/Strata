@@ -24,7 +24,7 @@
       style="background:{freshnessColor[asset.freshnessClass]}"
     >{freshnessText[asset.freshnessClass]}</span>
   </div>
-  <p class="issuer">{asset.issuerId}</p>
+  <p class="issuer">{asset.issuerId} · {asset.currency || 'USD'} · {asset.assetClass || 'Stablecoin'}</p>
   {#if asset.isAttested}
     <span class="attest">✓ Attested</span>
   {:else}

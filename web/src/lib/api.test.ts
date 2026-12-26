@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  assessAssetRisk,
   computeCollateralFactorBps,
   snapToTierSummary,
   type Snapshot,
@@ -46,5 +47,23 @@ describe('snapToTierSummary and computeCollateralFactorBps', () => {
     expect(
       computeCollateralFactorBps(snap, { 0: 10_000, 1: 9_800, 2: 9_600, 3: 5_000 }),
     ).toBe(7_500);
+  });
+
+  it('assessAssetRisk applies gradual haircuts for lapsed and concentration breaches', () => {
+    const snap = makeSnapshot([
+      { ordinal: 0, code: 'InsuredBankCash', bps: 10_000, tier: 0 },
+    ]);
+    snap.maxSingleCustodianBps = 3_400; // > 25% default cap
+
+    const conc = assessAssetRisk(snap, 'Daily');
+    expect(conc.concentrationBreach).toBe(true);
+    expect(conc.action).toBe('ThrottleBorrows');
+    expect(conc.borrowCapMultiplierBps).toBe(5_000);
+    expect(conc.collateralFactorBps).toBe(9_700);
+
+    const lapsed = assessAssetRisk(snap, 'Lapsed');
+    expect(lapsed.action).toBe('FreezeNewBorrows');
+    expect(lapsed.borrowCapMultiplierBps).toBe(0);
+    expect(lapsed.collateralFactorBps).toBe(9_500);
   });
 });

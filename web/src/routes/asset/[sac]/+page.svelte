@@ -2,12 +2,13 @@
   import { page } from '$app/stores';
   import { onMount } from 'svelte';
   import {
+    assessAssetRisk,
     computeCollateralFactorBps,
     getSnapshot,
     getHistory,
     snapToTierSummary,
   } from '$lib/api';
-  import type { Snapshot, TierSummary } from '$lib/api';
+  import type { RiskAssessment, Snapshot, TierSummary } from '$lib/api';
   import TierBar from '$lib/components/TierBar.svelte';
   import CompositionTable from '$lib/components/CompositionTable.svelte';
 
@@ -17,6 +18,7 @@
   let history: Snapshot[] = [];
   let tiers: TierSummary[] = [];
   let collateralFactorBps = 0;
+  let risk: RiskAssessment | null = null;
   let error = '';
 
   onMount(async () => {
@@ -28,7 +30,8 @@
       latest = snap.snapshot;
       history = hist.snapshots;
       tiers = snapToTierSummary(latest);
-      collateralFactorBps = computeCollateralFactorBps(latest);
+      risk = assessAssetRisk(latest, latest.isAttested ? 'AttestedMonthly' : 'Daily');
+      collateralFactorBps = risk.collateralFactorBps;
     } catch (e) {
       error = e instanceof Error ? e.message : 'Could not load snapshot';
     }
@@ -66,6 +69,17 @@
           <strong>{(collateralFactorBps / 100).toFixed(2)}%</strong>
           ({collateralFactorBps.toLocaleString('en-US')} bps)
         </span>
+        {#if latest.maxSingleCustodianBps}
+          <span class="badge {risk?.concentrationBreach ? 'issuer' : 'attested'}">
+            Max custodian {(latest.maxSingleCustodianBps / 100).toFixed(1)}%
+          </span>
+        {/if}
+        {#if risk}
+          <span>
+            Risk signal: <strong>{risk.action}</strong>
+            (Borrow cap {(risk.borrowCapMultiplierBps / 100).toFixed(0)}%)
+          </span>
+        {/if}
       </div>
     </header>
 

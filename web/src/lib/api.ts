@@ -14,6 +14,8 @@ export interface AssetSummary {
   assetSac: string;
   issuerId: string;
   displayName: string;
+  currency: string;
+  assetClass: 'Stablecoin' | 'TokenizedFund' | 'RegionalAnchor';
   freshnessClass: 'Daily' | 'AttestedMonthly' | 'Lapsed' | 'None';
   isAttested: boolean;
 }
@@ -26,14 +28,26 @@ export interface CompositionEntry {
 }
 
 export interface Snapshot {
+  currency?: string;
   asOf: string;
   publishedAt: string;
   composition: CompositionEntry[];
   totalReserveUsdCents: number;
+  maxSingleCustodianBps?: number;
   reportCid: string;
   reportHash: string;
   attestorId: string;
   isAttested: boolean;
+}
+
+export type RiskAction = 'Normal' | 'ThrottleBorrows' | 'FreezeNewBorrows' | 'EmergencyReview';
+
+export interface RiskAssessment {
+  collateralFactorBps: number;
+  borrowCapMultiplierBps: number;
+  action: RiskAction;
+  concentrationBreach: boolean;
+  freshnessClass: AssetSummary['freshnessClass'];
 }
 
 export interface TierSummary {
@@ -84,6 +98,62 @@ export function computeCollateralFactorBps(
     numerator += t.bps * weight;
   }
   return Math.floor(numerator / 10_000);
+}
+
+/**
+ * Mirror `CollateralPolicy.assess_asset` on-chain risk signal logic:
+ * gradual haircuts instead of cliff-to-0 liquidations.
+ */
+export function assessAssetRisk(
+  snap: Snapshot | null,
+  freshnessClass: AssetSummary['freshnessClass'],
+  opts: {
+    maxSingleCustodianBps?: number;
+    lapsedHaircutBps?: number;
+    concentrationHaircutBps?: number;
+    weights?: Record<number, number>;
+  } = {},
+): RiskAssessment {
+  if (!snap || freshnessClass === 'None') {
+    return {
+      collateralFactorBps: 0,
+      borrowCapMultiplierBps: 0,
+      action: 'FreezeNewBorrows',
+      concentrationBreach: false,
+      freshnessClass,
+    };
+  }
+  const baseFactor = computeCollateralFactorBps(snap, opts.weights);
+  const maxCap = opts.maxSingleCustodianBps ?? 2_500;
+  const lapsedHaircut = opts.lapsedHaircutBps ?? 500;
+  const concHaircut = opts.concentrationHaircutBps ?? 300;
+  const concentrationBreach = (snap.maxSingleCustodianBps ?? 0) > maxCap;
+
+  if (freshnessClass === 'Lapsed') {
+    return {
+      collateralFactorBps: Math.max(0, baseFactor - lapsedHaircut),
+      borrowCapMultiplierBps: 0,
+      action: 'FreezeNewBorrows',
+      concentrationBreach,
+      freshnessClass,
+    };
+  }
+  if (concentrationBreach) {
+    return {
+      collateralFactorBps: Math.max(0, baseFactor - concHaircut),
+      borrowCapMultiplierBps: 5_000,
+      action: 'ThrottleBorrows',
+      concentrationBreach,
+      freshnessClass,
+    };
+  }
+  return {
+    collateralFactorBps: baseFactor,
+    borrowCapMultiplierBps: 10_000,
+    action: 'Normal',
+    concentrationBreach: false,
+    freshnessClass,
+  };
 }
 
 async function get<T>(path: string): Promise<T> {
