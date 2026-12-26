@@ -52,7 +52,8 @@ GENIUS monthly disclosures  OCC Form PS-01 (daily)  Attestation PDFs
 │      freshness_class(asset) → Daily|AttestedMonthly|Lapsed|None  │
 │  CollateralPolicy  ← tier-weighted collateral_factor(asset) → u32│
 │      factor = Σ(tier_weight × tier_share) / 10000                │
-│      recalculates automatically on every new snapshot            │
+│      assess_asset() → RiskAssessment (gradual haircuts/caps)    │
+│  SEP40Adapter      ← standard SEP-40 oracle (lastprice/price)   │
 └──────────────────────────────┬──────────────────────────────────┘
                                │  public reads
                                ▼

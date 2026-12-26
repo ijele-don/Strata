@@ -28,16 +28,24 @@ ADMIN=$(stellar account address --source "$DEPLOYER_SECRET")
 DIR_ID=$(deploy  AttestorDirectory  "$WASM/attestor_directory.wasm")
 REG_ID=$(deploy  CompositionRegistry "$WASM/composition_registry.wasm")
 POL_ID=$(deploy  CollateralPolicy   "$WASM/collateral_policy.wasm")
+SEP_ID=$(deploy  SEP40Adapter       "$WASM/sep40_adapter.wasm")
 
 echo "Initialising…"
 stellar contract invoke --id "$DIR_ID" "${ARGS[@]}" -- init --admin "$ADMIN"
 stellar contract invoke --id "$REG_ID" "${ARGS[@]}" -- init --admin "$ADMIN" --directory "$DIR_ID"
 stellar contract invoke --id "$POL_ID" "${ARGS[@]}" -- init --admin "$ADMIN" --registry "$REG_ID"
+stellar contract invoke --id "$SEP_ID" "${ARGS[@]}" -- init \
+  --registry "$REG_ID" \
+  --policy "$POL_ID" \
+  --base '{"Other":"USD"}' \
+  --decimals 7 \
+  --resolution 86400
 
 cat > .env.contracts <<EOF
 STRATA_DIR_CONTRACT_ID=$DIR_ID
 STRATA_REGISTRY_CONTRACT_ID=$REG_ID
 STRATA_POLICY_CONTRACT_ID=$POL_ID
+STRATA_SEP40_CONTRACT_ID=$SEP_ID
 EOF
 
 echo "=== Done ==="; cat .env.contracts
